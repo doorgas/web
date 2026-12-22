@@ -1,61 +1,59 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { eq } from 'drizzle-orm';
 import { db } from '@/lib/db';
 import { drivers } from '@/lib/schema';
-import { eq } from 'drizzle-orm';
+import { requireDriver } from '@/lib/api-auth';
+import { asNumber, asOptionalText, badRequest, notFound, readJsonObject, serverError } from '@/lib/api-utils';
 
+const MAX_ADDRESS_LENGTH = 255;
+
+/** Update the signed-in driver's own current position. */
 export async function PUT(req: NextRequest) {
+  const auth = await requireDriver();
+  if (!auth.ok) return auth.response;
+
   try {
-    const body = await req.json();
-    const { userId, latitude, longitude, address } = body;
+    const body = await readJsonObject(req);
 
-    if (!userId || latitude === undefined || longitude === undefined) {
-      return NextResponse.json(
-        { success: false, error: 'User ID, latitude, and longitude are required' },
-        { status: 400 }
-      );
+    if (body.latitude === undefined || body.longitude === undefined) {
+      return badRequest('Latitude and longitude are required');
     }
 
-    // Validate coordinates
-    if (typeof latitude !== 'number' || typeof longitude !== 'number') {
-      return NextResponse.json(
-        { success: false, error: 'Latitude and longitude must be numbers' },
-        { status: 400 }
-      );
+    if (typeof body.latitude !== 'number' || typeof body.longitude !== 'number') {
+      return badRequest('Latitude and longitude must be numbers');
     }
 
-    if (latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180) {
-      return NextResponse.json(
-        { success: false, error: 'Invalid coordinates' },
-        { status: 400 }
-      );
+    const latitude = asNumber(body.latitude, -90, 90);
+    const longitude = asNumber(body.longitude, -180, 180);
+    if (latitude === null || longitude === null) {
+      return badRequest('Invalid coordinates');
     }
 
-    // Update driver location
-    const result = await db
+    if (body.address !== undefined && body.address !== null && typeof body.address !== 'string') {
+      return badRequest('Address must be a string');
+    }
+    const address = asOptionalText(body.address, MAX_ADDRESS_LENGTH) || `${latitude}, ${longitude}`;
+
+    const [result] = await db
       .update(drivers)
-      .set({ 
+      .set({
         currentLatitude: latitude.toString(),
         currentLongitude: longitude.toString(),
-        currentAddress: address || `${latitude}, ${longitude}`,
-        updatedAt: new Date()
+        currentAddress: address,
+        updatedAt: new Date(),
       })
-      .where(eq(drivers.userId, userId));
+      .where(eq(drivers.id, auth.driver.id));
+
+    if (result.affectedRows !== 1) {
+      return notFound('Driver not found');
+    }
 
     return NextResponse.json({
       success: true,
       message: 'Driver location updated successfully',
-      location: {
-        latitude,
-        longitude,
-        address: address || `${latitude}, ${longitude}`
-      }
+      location: { latitude, longitude, address },
     });
-
   } catch (error) {
-    console.error('Error updating driver location:', error);
-    return NextResponse.json(
-      { success: false, error: 'Failed to update driver location' },
-      { status: 500 }
-    );
+    return serverError('driver/location', error, 'Failed to update driver location');
   }
 }

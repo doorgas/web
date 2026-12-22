@@ -2,6 +2,7 @@
 
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
+import { useSession } from 'next-auth/react';
 import { Home, ShoppingCart, User, Package, MessageCircle, Truck, Settings, HeadphonesIcon } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useCart } from '@/contexts/CartContext';
@@ -37,6 +38,11 @@ export function MobileNav({ userRole = 'customer' }: MobileNavProps) {
   const pathname = usePathname();
   const { state } = useCart();
   const { isLoading } = useTheme();
+  const { status } = useSession();
+
+  // Every destination requires a session. For signed-out visitors a prefetch
+  // would only fetch redirects, so it is switched off for them.
+  const prefetch = status === 'authenticated' ? undefined : false;
 
   const navItems = getNavItems(userRole);
   const filteredItems = navItems.filter(item => 
@@ -52,6 +58,7 @@ export function MobileNav({ userRole = 'customer' }: MobileNavProps) {
             <Link
               key={item.href}
               href={item.href}
+              prefetch={prefetch}
               className={cn(
                 "flex flex-col items-center py-2 px-3 rounded-lg transition-all duration-200",
                 isActive

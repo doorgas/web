@@ -1,11 +1,11 @@
 'use client';
 
-import { useEffect, useCallback } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import { useRouter } from 'next/navigation';
-import { validateLicense, getCurrentDomain, getStoredLicenseStatus } from '@/lib/license';
+import { validateLicense } from '@/lib/license';
 
 interface UseLicenseGuardOptions {
-  checkInterval?: number; // in milliseconds, default 30 seconds
+  checkInterval?: number; // in milliseconds, default 60 seconds
   redirectOnFailure?: boolean; // default true
   skipCheck?: boolean; // skip license checking entirely, default false
   onLicenseInvalid?: () => void;
@@ -14,132 +14,101 @@ interface UseLicenseGuardOptions {
 
 export function useLicenseGuard(options: UseLicenseGuardOptions = {}) {
   const {
-    checkInterval = 5000, // 5 seconds - much faster for deleted client detection
+    // The check runs in the visitor's own browser, so polling faster adds no protection.
+    checkInterval = 60000,
     redirectOnFailure = true,
     skipCheck = false,
     onLicenseInvalid,
     onLicenseValid
   } = options;
-  
+
   const router = useRouter();
 
-  const performLicenseCheck = useCallback(async () => {
+  // Callers usually pass inline callbacks; keeping them in refs means a
+  // re-render never rebuilds the interval below.
+  const onInvalidRef = useRef(onLicenseInvalid);
+  const onValidRef = useRef(onLicenseValid);
+  const routerRef = useRef(router);
+  const redirectRef = useRef(redirectOnFailure);
+  onInvalidRef.current = onLicenseInvalid;
+  onValidRef.current = onLicenseValid;
+  routerRef.current = router;
+  redirectRef.current = redirectOnFailure;
+
+  const inFlightRef = useRef(false);
+  const lastCheckAtRef = useRef(0);
+
+  const performLicenseCheck = useCallback(async (): Promise<boolean> => {
+    // Never start a second check while one is still running.
+    if (inFlightRef.current) return true;
+    inFlightRef.current = true;
+
     try {
-      const currentDomain = getCurrentDomain();
-      const storedStatus = getStoredLicenseStatus();
-      
-      console.log('License check - current domain:', currentDomain);
-      console.log('Stored status:', storedStatus ? { 
-        isValid: storedStatus.isValid, 
-        lastVerified: new Date(storedStatus.lastVerified || 0).toISOString(),
-        licenseKey: storedStatus.licenseKey?.substring(0, 10) + '...'
-      } : null);
-      
-      // Check if we're on the license setup page to prevent redirect loops
-      const isOnLicenseSetup = typeof window !== 'undefined' && 
-                              window.location.pathname === '/license-setup';
-      
-      // ALWAYS validate - be very strict
       const result = await validateLicense();
-      
-      if (!result.isValid) {
-        console.warn('License validation failed:', result.error);
-        
-        // Immediately clear ALL license data from cookie and localStorage
-        if (typeof window !== 'undefined') {
-          document.cookie = 'license_key=; path=/; expires=Thu, 01 Jan 1970 00:00:01 GMT';
-          localStorage.removeItem('saas_license_status');
-          
-          // Force clear any cached license status
-          sessionStorage.removeItem('saas_license_status');
-          sessionStorage.removeItem('license_cache');
-        }
-        
-        // Special handling for deleted clients - immediate redirect
-        const isDeletedClient = result.error?.includes('Invalid license key') || 
-                               result.error?.includes('License key not found');
-        
-        if (onLicenseInvalid) {
-          onLicenseInvalid();
-        }
-        
-        if (redirectOnFailure && !isOnLicenseSetup) {
-          if (result.needsSetup || isDeletedClient) {
-            // Force immediate redirect for deleted clients
-            if (isDeletedClient) {
-              console.error('Client deleted from admin panel - immediate access revocation');
-              window.location.href = '/license-invalid';
-            } else {
-              router.push('/license-setup');
-            }
-          } else {
-            router.push('/license-invalid');
-          }
-        }
-        
-        return false;
-      } else {
-        console.log('License validation successful');
-        if (onLicenseValid) {
-          onLicenseValid();
-        }
+      lastCheckAtRef.current = Date.now();
+
+      // A network error or time-out says nothing about the licence: keep the session.
+      if (result.indeterminate) return true;
+
+      if (result.isValid) {
+        onValidRef.current?.();
         return true;
       }
-    } catch (error) {
-      console.error('License check failed:', error);
-      
+
       // Check if we're on the license setup page to prevent redirect loops
-      const isOnLicenseSetup = typeof window !== 'undefined' && 
-                              window.location.pathname === '/license-setup';
-      
-      // Clear license on any error - be very strict
-      if (typeof window !== 'undefined') {
-        document.cookie = 'license_key=; path=/; expires=Thu, 01 Jan 1970 00:00:01 GMT';
-        localStorage.removeItem('saas_license_status');
+      const isOnLicenseSetup = window.location.pathname === '/license-setup';
+
+      // Special handling for deleted clients - immediate redirect
+      const isDeletedClient = Boolean(
+        result.error?.includes('Invalid license key') || result.error?.includes('License key not found')
+      );
+
+      onInvalidRef.current?.();
+
+      if (redirectRef.current && !isOnLicenseSetup) {
+        if (isDeletedClient) {
+          // Force immediate redirect for deleted clients
+          window.location.href = '/license-invalid';
+        } else if (result.needsSetup) {
+          routerRef.current.push('/license-setup');
+        } else {
+          routerRef.current.push('/license-invalid');
+        }
       }
-      
-      if (onLicenseInvalid) {
-        onLicenseInvalid();
-      }
-      
-      if (redirectOnFailure && !isOnLicenseSetup) {
-        router.push('/license-setup');
-      }
-      
+
       return false;
+    } catch (error) {
+      // Unexpected failure of the check itself: not a licence verdict.
+      console.error('License check failed:', error);
+      return true;
+    } finally {
+      inFlightRef.current = false;
     }
-  }, [checkInterval, redirectOnFailure, onLicenseInvalid, onLicenseValid, router]);
+  }, []);
 
   useEffect(() => {
     // Skip all license checking if skipCheck is true
-    if (skipCheck) {
-      console.log('License checking skipped for this route');
-      return;
-    }
+    if (skipCheck) return;
 
     // Initial check
     performLicenseCheck();
 
-    // Set up interval checking
-    const intervalId = setInterval(performLicenseCheck, checkInterval);
+    // Periodic check, paused while the tab is in the background
+    const intervalId = setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      performLicenseCheck();
+    }, checkInterval);
 
-    // DISABLED: Check on window focus (catches domain changes when user returns to tab)
-    // const handleFocus = () => {
-    //   performLicenseCheck();
-    // };
-
-    // DISABLED: Check when domain might have changed (via popstate - back/forward)
-    // const handlePopState = () => {
-    //   performLicenseCheck();
-    // };
-
-    // window.addEventListener('focus', handleFocus);
-    // window.addEventListener('popstate', handlePopState);
+    // Catch up when the tab comes back after missing a tick
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (Date.now() - lastCheckAtRef.current >= checkInterval) performLicenseCheck();
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
       clearInterval(intervalId);
-      // window.removeEventListener('focus', handleFocus);
-      // window.removeEventListener('popstate', handlePopState);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, [performLicenseCheck, checkInterval, skipCheck]);
 

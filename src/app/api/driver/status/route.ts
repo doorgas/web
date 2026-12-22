@@ -1,48 +1,39 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { eq } from 'drizzle-orm';
 import { db } from '@/lib/db';
 import { drivers } from '@/lib/schema';
-import { eq } from 'drizzle-orm';
+import { requireDriver } from '@/lib/api-auth';
+import { asEnum, badRequest, notFound, readJsonObject, serverError } from '@/lib/api-utils';
 
+const DRIVER_STATUSES = ['available', 'busy', 'offline'] as const;
+
+/** Change the signed-in driver's own availability. */
 export async function PUT(req: NextRequest) {
+  const auth = await requireDriver();
+  if (!auth.ok) return auth.response;
+
   try {
-    const body = await req.json();
-    const { userId, status } = body;
+    const body = await readJsonObject(req);
 
-    if (!userId || !status) {
-      return NextResponse.json(
-        { success: false, error: 'User ID and status are required' },
-        { status: 400 }
-      );
+    const status = asEnum(body.status, DRIVER_STATUSES);
+    if (!status) {
+      return badRequest('Invalid status. Must be available, busy, or offline');
     }
 
-    // Validate status
-    const validStatuses = ['available', 'busy', 'offline'];
-    if (!validStatuses.includes(status)) {
-      return NextResponse.json(
-        { success: false, error: 'Invalid status. Must be available, busy, or offline' },
-        { status: 400 }
-      );
-    }
-
-    // Update driver status
-    const result = await db
+    const [result] = await db
       .update(drivers)
-      .set({ 
-        status,
-        updatedAt: new Date()
-      })
-      .where(eq(drivers.userId, userId));
+      .set({ status, updatedAt: new Date() })
+      .where(eq(drivers.id, auth.driver.id));
+
+    if (result.affectedRows !== 1) {
+      return notFound('Driver not found');
+    }
 
     return NextResponse.json({
       success: true,
-      message: `Driver status updated to ${status}`
+      message: `Driver status updated to ${status}`,
     });
-
   } catch (error) {
-    console.error('Error updating driver status:', error);
-    return NextResponse.json(
-      { success: false, error: 'Failed to update driver status' },
-      { status: 500 }
-    );
+    return serverError('driver/status', error, 'Failed to update driver status');
   }
 }

@@ -1,105 +1,119 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
-import { products, productVariants, variationAttributes, variationAttributeValues } from '@/lib/schema';
+import { products, productVariants } from '@/lib/schema';
 import { eq, and } from 'drizzle-orm';
 import { normalizeVariationAttributes, normalizeVariantOptions } from '@/utils/jsonUtils';
+import { requireUser } from '@/lib/api-auth';
+import { asId, notFound, serverError } from '@/lib/api-utils';
+
+const CACHE_HEADERS = { 'Cache-Control': 'private, max-age=30' };
+const MAX_VARIANTS = 500;
+
+interface PriceMatrixEntry {
+  price: number;
+  comparePrice: number | null;
+  variantId: string;
+  sku: string | null;
+  outOfStock: boolean;
+}
 
 export async function GET(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const auth = await requireUser();
+  if (!auth.ok) return auth.response;
+
   try {
-    const { id: productId } = await params;
+    const { id: rawProductId } = await params;
+    const productId = asId(rawProductId);
 
     if (!productId) {
-      return NextResponse.json({ success: false, error: 'Product ID is required' }, { status: 400 });
+      return notFound('Product not found');
     }
 
-    // First, check if the product exists and is variable
-    const product = await db
-      .select({
-        id: products.id,
-        name: products.name,
-        productType: products.productType,
-        variationAttributes: products.variationAttributes,
-        basePrice: products.price,
-      })
-      .from(products)
-      .where(and(eq(products.id, productId), eq(products.isActive, true)))
-      .limit(1);
+    // Both reads only depend on the product id, so they run together. Cost
+    // price and stock counts are internal and deliberately not selected.
+    const [productRows, variants] = await Promise.all([
+      db
+        .select({
+          id: products.id,
+          name: products.name,
+          productType: products.productType,
+          variationAttributes: products.variationAttributes,
+          basePrice: products.price,
+        })
+        .from(products)
+        .where(and(eq(products.id, productId), eq(products.isActive, true)))
+        .limit(1),
+      db
+        .select({
+          id: productVariants.id,
+          title: productVariants.title,
+          sku: productVariants.sku,
+          price: productVariants.price,
+          comparePrice: productVariants.comparePrice,
+          weight: productVariants.weight,
+          image: productVariants.image,
+          variantOptions: productVariants.variantOptions,
+          isActive: productVariants.isActive,
+          outOfStock: productVariants.outOfStock,
+        })
+        .from(productVariants)
+        .where(and(
+          eq(productVariants.productId, productId),
+          eq(productVariants.isActive, true)
+        ))
+        .orderBy(productVariants.position)
+        .limit(MAX_VARIANTS),
+    ]);
 
-    if (product.length === 0) {
-      return NextResponse.json({ success: false, error: 'Product not found' }, { status: 404 });
+    const productData = productRows[0];
+    if (!productData) {
+      return notFound('Product not found');
     }
 
-    const productData = product[0];
+    const productSummary = {
+      id: productData.id,
+      name: productData.name,
+      productType: productData.productType,
+      basePrice: parseFloat(productData.basePrice?.toString() || '0'),
+    };
 
     // If it's not a variable product, return empty variants
     if (productData.productType !== 'variable') {
-      return NextResponse.json({
-        success: true,
-        data: {
-          product: {
-            id: productData.id,
-            name: productData.name,
-            productType: productData.productType,
-            basePrice: parseFloat(productData.basePrice?.toString() || '0'),
+      return NextResponse.json(
+        {
+          success: true,
+          data: {
+            product: productSummary,
+            variants: [],
+            priceMatrix: {},
+            totalVariants: 0,
           },
-          variants: [],
-          priceMatrix: {},
-          totalVariants: 0,
         },
-      });
+        { headers: CACHE_HEADERS }
+      );
     }
 
-    // Fetch all variants for this product
-    const variants = await db
-      .select({
-        id: productVariants.id,
-        title: productVariants.title,
-        sku: productVariants.sku,
-        price: productVariants.price,
-        comparePrice: productVariants.comparePrice,
-        costPrice: productVariants.costPrice,
-        weight: productVariants.weight,
-        image: productVariants.image,
-        inventoryQuantity: productVariants.inventoryQuantity,
-        variantOptions: productVariants.variantOptions,
-        isActive: productVariants.isActive,
-        outOfStock: productVariants.outOfStock,
-      })
-      .from(productVariants)
-      .where(and(
-        eq(productVariants.productId, productId),
-        eq(productVariants.isActive, true)
-      ))
-      .orderBy(productVariants.position);
-
-    // Parse variation attributes for frontend using utility function
+    // Parse variation attributes for the frontend
     let variationAttributes = null;
     try {
       if (productData.variationAttributes) {
         variationAttributes = normalizeVariationAttributes(productData.variationAttributes);
-        console.log('Normalized variation attributes:', variationAttributes);
       }
-    } catch (e) {
-      console.warn('Failed to parse variation attributes:', e);
+    } catch {
+      console.warn('Failed to parse variation attributes for product', productData.id);
     }
 
-    // Transform variants data
-    const transformedVariants = variants.map(variant => {
-      let attributes = {};
+    const transformedVariants = variants.map((variant) => {
+      let attributes: { [key: string]: string } = {};
       try {
         if (variant.variantOptions) {
-          console.log('=== VARIANT OPTIONS PARSING ===');
-          console.log('Raw variantOptions for', variant.title, ':', variant.variantOptions);
-          
-          // Use the normalizeVariantOptions utility function
           attributes = normalizeVariantOptions(variant.variantOptions);
-          console.log('Normalized attributes:', attributes);
         }
-      } catch (e) {
-        console.warn('Failed to parse variant options:', e);
+      } catch {
+        console.warn('Failed to parse variant options for variant', variant.id);
       }
 
       return {
@@ -108,60 +122,46 @@ export async function GET(
         sku: variant.sku,
         price: parseFloat(variant.price?.toString() || '0'),
         comparePrice: variant.comparePrice ? parseFloat(variant.comparePrice.toString()) : null,
-        costPrice: variant.costPrice ? parseFloat(variant.costPrice.toString()) : null,
         weight: variant.weight ? parseFloat(variant.weight.toString()) : null,
         image: variant.image || '',
-        inventoryQuantity: variant.inventoryQuantity || 0,
         attributes,
         isActive: variant.isActive || false,
-        outOfStock: Boolean(variant.outOfStock), // Convert to boolean (1 becomes true, 0/null becomes false)
+        outOfStock: Boolean(variant.outOfStock), // 1 becomes true, 0/null becomes false
       };
     });
 
-    // Build price matrix for quick attribute-based lookups
-    const priceMatrix: { [key: string]: any } = {};
-    transformedVariants.forEach(variant => {
-      // Create a key from sorted attributes
+    // Price matrix for quick attribute-based lookups. The keys are built from
+    // attribute names stored in the database, so the object has no prototype.
+    const priceMatrix: Record<string, PriceMatrixEntry> = Object.create(null);
+    for (const variant of transformedVariants) {
       const attributeKey = Object.entries(variant.attributes)
         .sort(([a], [b]) => a.localeCompare(b))
         .map(([key, value]) => `${key}:${value}`)
         .join('|');
-      
-      console.log('=== API PRICE MATRIX DEBUG ===');
-      console.log('Variant:', variant.title, variant.sku);
-      console.log('Variant attributes:', variant.attributes);
-      console.log('Variant stock info - outOfStock:', variant.outOfStock, 'inventoryQuantity:', variant.inventoryQuantity);
-      console.log('Generated key:', attributeKey);
-      
+
       priceMatrix[attributeKey] = {
         price: variant.price,
         comparePrice: variant.comparePrice,
         variantId: variant.id,
-        inventoryQuantity: variant.inventoryQuantity,
         sku: variant.sku,
         outOfStock: variant.outOfStock,
       };
-    });
-    
-    console.log('Final price matrix:', priceMatrix);
+    }
 
-    return NextResponse.json({
-      success: true,
-      data: {
-        product: {
-          id: productData.id,
-          name: productData.name,
-          productType: productData.productType,
-          basePrice: parseFloat(productData.basePrice?.toString() || '0'),
+    return NextResponse.json(
+      {
+        success: true,
+        data: {
+          product: productSummary,
+          variants: transformedVariants,
+          variationAttributes,
+          priceMatrix,
+          totalVariants: transformedVariants.length,
         },
-        variants: transformedVariants,
-        variationAttributes,
-        priceMatrix,
-        totalVariants: transformedVariants.length,
       },
-    });
+      { headers: CACHE_HEADERS }
+    );
   } catch (error) {
-    console.error('Error fetching product variants:', error);
-    return NextResponse.json({ success: false, error: 'Failed to fetch product variants' }, { status: 500 });
+    return serverError('products.variants', error, 'Failed to fetch product variants');
   }
 }

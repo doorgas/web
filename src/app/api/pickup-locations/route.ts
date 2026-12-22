@@ -1,29 +1,38 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextResponse } from 'next/server';
+import { desc, eq } from 'drizzle-orm';
 import { db } from '@/lib/db';
 import { pickupLocations } from '@/lib/schema';
-import { eq, desc } from 'drizzle-orm';
+import { requireUser } from '@/lib/api-auth';
+import { serverError } from '@/lib/api-utils';
 
-export async function GET(req: NextRequest) {
+const MAX_LOCATIONS = 100;
+
+/** Active pickup locations a signed-in customer can choose at checkout. */
+export async function GET() {
+  const auth = await requireUser();
+  if (!auth.ok) return auth.response;
+
   try {
-    // Only fetch active pickup locations for customers
     const locations = await db
-      .select()
+      .select({
+        id: pickupLocations.id,
+        name: pickupLocations.name,
+        address: pickupLocations.address,
+        instructions: pickupLocations.instructions,
+        latitude: pickupLocations.latitude,
+        longitude: pickupLocations.longitude,
+        isActive: pickupLocations.isActive,
+      })
       .from(pickupLocations)
       .where(eq(pickupLocations.isActive, true))
-      .orderBy(desc(pickupLocations.createdAt));
-    
-    return NextResponse.json({
-      success: true,
-      data: locations
-    });
-  } catch (error) {
-    console.error('Error fetching pickup locations:', error);
+      .orderBy(desc(pickupLocations.createdAt))
+      .limit(MAX_LOCATIONS);
+
     return NextResponse.json(
-      { 
-        success: false, 
-        error: 'Failed to fetch pickup locations' 
-      }, 
-      { status: 500 }
+      { success: true, data: locations },
+      { headers: { 'Cache-Control': 'private, max-age=60' } }
     );
+  } catch (error) {
+    return serverError('pickup-locations', error, 'Failed to fetch pickup locations');
   }
 }

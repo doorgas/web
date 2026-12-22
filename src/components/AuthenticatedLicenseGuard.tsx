@@ -11,48 +11,34 @@ interface AuthenticatedLicenseGuardProps {
 }
 
 // Routes that should never have license checking (public routes)
+const PUBLIC_ROUTES = [
+  '/register',
+  '/verify-otp',
+  '/license-setup',
+  '/license-invalid',
+  // Debug and testing routes
+  '/debug/',
+  '/test-admin-connection'
+];
+
 function isPublicRoute(pathname: string): boolean {
-  const publicRoutes = [
-    '/register',
-    '/verify-otp',
-    '/license-setup',
-    '/license-invalid',
-    // Debug and testing routes
-    '/debug/',
-    '/test-admin-connection'
-  ];
-  
-  return publicRoutes.some(route => pathname.startsWith(route));
+  return PUBLIC_ROUTES.some(route => pathname.startsWith(route));
 }
 
 export default function AuthenticatedLicenseGuard({ children }: AuthenticatedLicenseGuardProps) {
-  const { data: session, status } = useSession();
-  const pathname = usePathname();
-  
-  // Always show children immediately for public routes
-  if (isPublicRoute(pathname)) {
-    console.log('Public route - skipping all license checks:', pathname);
-    return <>{children}</>;
-  }
-  
-  // Always show children immediately for unauthenticated users
-  // Let middleware handle the redirect to /register
-  if (status === 'loading') {
-    console.log('Session loading - showing children without license checks');
-    return <>{children}</>;
-  }
-  
-  if (status === 'unauthenticated' || !session) {
-    console.log('Unauthenticated user - skipping all license checks, middleware will handle redirect');
-    return <>{children}</>;
-  }
-  
-  // Only authenticated users get license checking components
-  console.log('Authenticated user - enabling license checks for:', pathname);
+  const { status } = useSession();
+  const pathname = usePathname() || '';
+
+  // Only signed-in users on non-public routes get the licence checks.
+  const enabled = status === 'authenticated' && !isPublicRoute(pathname);
+
+  // The same wrappers are rendered in every session state. Returning a
+  // different tree once the session resolves would unmount and remount the
+  // whole page (and repeat all of its data fetching).
   return (
-    <DomainVerificationMonitor checkInterval={30000}>
-      <LicenseGuard>
-        <RealtimeLicenseCheck>
+    <DomainVerificationMonitor checkInterval={120000} skipCheck={!enabled}>
+      <LicenseGuard skipCheck={!enabled}>
+        <RealtimeLicenseCheck skipCheck={!enabled}>
           {children}
         </RealtimeLicenseCheck>
       </LicenseGuard>

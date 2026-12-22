@@ -1,6 +1,6 @@
 'use client'
 
-import { Search, Bell, Menu, ArrowLeft, Loader2 } from 'lucide-react';
+import { Search, Bell, Menu, ArrowLeft } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
@@ -8,6 +8,35 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { useRouter } from 'next/navigation';
 import Image from 'next/image';
 import { useTheme } from '@/components/providers/ThemeProvider';
+
+// next/image only optimises (and only accepts) logos on the image host that is
+// configured in next.config.ts; any other host would make it throw at render.
+const OPTIMIZABLE_LOGO_HOST = /^[a-z0-9-]+\.public\.blob\.vercel-storage\.com$/i;
+
+type LogoSource = { src: string; optimizable: boolean };
+
+/** The store logo to render, or null when the configured value is not a usable image URL. */
+function resolveLogo(value: unknown): LogoSource | null {
+  if (typeof value !== 'string') return null;
+  const src = value.trim();
+  if (!src || src.length > 2048) return null;
+
+  // A path on this site
+  if (src.startsWith('/') && !src.startsWith('//')) {
+    return { src, optimizable: false };
+  }
+
+  try {
+    const url = new URL(src);
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
+    return {
+      src: url.toString(),
+      optimizable: url.protocol === 'https:' && url.port === '' && OPTIMIZABLE_LOGO_HOST.test(url.hostname),
+    };
+  } catch {
+    return null;
+  }
+}
 
 interface HeaderProps {
   title: string;
@@ -20,6 +49,7 @@ interface HeaderProps {
 export function Header({ title, showSearch = false, notifications = 0, onMenuClick, showBack = false }: HeaderProps) {
   const router = useRouter();
   const { storeSettings, isLoading } = useTheme();
+  const logo = resolveLogo(storeSettings.appearance_logo_url || storeSettings.logo_url);
 
   return (
     <header className="sticky top-0 z-40 w-full bg-gradient-card backdrop-blur border-b border-border">
@@ -55,14 +85,26 @@ export function Header({ title, showSearch = false, notifications = 0, onMenuCli
                 </>
               ) : (
                 <>
-                  {(storeSettings.appearance_logo_url || storeSettings.logo_url) && (
+                  {logo && (
                     <div className="relative w-8 h-8">
-                      <Image
-                        src={storeSettings.appearance_logo_url || storeSettings.logo_url || ''}
-                        alt="Store Logo"
-                        fill
-                        className="object-contain"
-                      />
+                      {logo.optimizable ? (
+                        <Image
+                          src={logo.src}
+                          alt="Store Logo"
+                          fill
+                          sizes="32px"
+                          className="object-contain"
+                        />
+                      ) : (
+                        <img
+                          src={logo.src}
+                          alt="Store Logo"
+                          width={32}
+                          height={32}
+                          decoding="async"
+                          className="w-full h-full object-contain"
+                        />
+                      )}
                     </div>
                   )}
                   <h1 className="text-xl font-bold bg-gradient-primary bg-clip-text text-transparent">

@@ -1,51 +1,23 @@
 import { NextResponse } from 'next/server';
-import { db } from '@/lib/db';
-import { settings } from '@/lib/schema';
-import { eq, or } from 'drizzle-orm';
+import { requireUser } from '@/lib/api-auth';
+import { serverError } from '@/lib/api-utils';
+import { loadOrderSettings } from '@/lib/settings';
 
-// GET - Fetch order settings
+// GET - Fetch order settings (minimum order value and fees)
 export async function GET() {
+  const auth = await requireUser();
+  if (!auth.ok) return auth.response;
+
   try {
-    const orderSettings = await db
-      .select()
-      .from(settings)
-      .where(
-        or(
-          eq(settings.key, 'order_minimum_order_value'),
-          eq(settings.key, 'order_delivery_fee'),
-          eq(settings.key, 'order_shipping_fee')
-        )
-      );
-
-    // Convert to key-value object for easier use
-    const settingsObj = orderSettings.reduce((acc, setting) => {
-      let value: any = setting.value;
-      
-      // Parse numeric values
-      if (setting.type === 'number' || setting.key.includes('fee') || setting.key.includes('value')) {
-        value = parseFloat(setting.value) || 0;
-      } else if (setting.type === 'boolean') {
-        value = setting.value === 'true';
-      } else if (setting.type === 'json') {
-        try {
-          value = JSON.parse(setting.value);
-        } catch (e) {
-          console.warn(`Failed to parse JSON for setting ${setting.key}:`, e);
-        }
-      }
-      
-      acc[setting.key] = value;
-      return acc;
-    }, {} as Record<string, any>);
-
-    // Return with default values if settings don't exist
+    // loadOrderSettings (cached) throws when the settings cannot be read, so a
+    // database problem is answered with an error instead of made-up zero fees.
+    const settings = await loadOrderSettings();
     return NextResponse.json({
-      minimumOrderValue: settingsObj.order_minimum_order_value || 0,
-      deliveryFee: settingsObj.order_delivery_fee || 0,
-      shippingFee: settingsObj.order_shipping_fee || 0
+      minimumOrderValue: settings.minimumOrderValue,
+      deliveryFee: settings.deliveryFee,
+      shippingFee: settings.shippingFee,
     });
   } catch (error) {
-    console.error('Error fetching order settings:', error);
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    return serverError('settings.order', error);
   }
 }

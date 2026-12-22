@@ -1,43 +1,61 @@
 import { NextResponse } from 'next/server';
-import { getServerSession } from 'next-auth';
-import { authOptions } from '@/lib/auth';
+import { and, desc, eq, gte, inArray } from 'drizzle-orm';
 import { db } from '@/lib/db';
-import { twilioCallSessions, user } from '@/lib/schema';
-import { eq, and, or } from 'drizzle-orm';
+import { chatConversations, twilioCallSessions, user } from '@/lib/schema';
+import { requireUser } from '@/lib/api-auth';
+import { serverError } from '@/lib/api-utils';
 
+/** A call rings for at most this long; older unanswered calls are ignored. */
+const RING_TIMEOUT_MS = 60_000;
+
+// GET /api/chat/calls/incoming - The call that is ringing for the signed-in user, if any.
+// Polled by every signed-in tab, so the common "no call" case is one small query.
 export async function GET() {
-  try {
-    const session = await getServerSession(authOptions);
-    if (!session?.user?.id) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-    }
+  const auth = await requireUser();
+  if (!auth.ok) return auth.response;
 
-    const ringingCalls = await db
+  try {
+    const [call] = await db
       .select({
         id: twilioCallSessions.id,
         conversationId: twilioCallSessions.conversationId,
         callerId: twilioCallSessions.callerId,
-        receiverId: twilioCallSessions.receiverId,
         status: twilioCallSessions.status,
         createdAt: twilioCallSessions.createdAt,
-        callerName: user.name,
       })
       .from(twilioCallSessions)
-      .leftJoin(user, eq(twilioCallSessions.callerId, user.id))
       .where(
         and(
-          eq(twilioCallSessions.receiverId, session.user.id),
-          or(
-            eq(twilioCallSessions.status, 'ringing'),
-            eq(twilioCallSessions.status, 'initiated')
-          )
+          eq(twilioCallSessions.receiverId, auth.user.id),
+          inArray(twilioCallSessions.status, ['ringing', 'initiated']),
+          gte(twilioCallSessions.createdAt, new Date(Date.now() - RING_TIMEOUT_MS))
         )
       )
+      .orderBy(desc(twilioCallSessions.createdAt))
       .limit(1);
 
-    return NextResponse.json({ call: ringingCalls[0] || null });
+    if (!call) return NextResponse.json({ call: null });
+
+    const [callerRows, conversationRows] = await Promise.all([
+      db.select({ name: user.name }).from(user).where(eq(user.id, call.callerId)).limit(1),
+      db
+        .select({ driverId: chatConversations.driverId })
+        .from(chatConversations)
+        .where(eq(chatConversations.id, call.conversationId))
+        .limit(1),
+    ]);
+
+    const conversation = conversationRows[0];
+
+    return NextResponse.json({
+      call: {
+        ...call,
+        callerName: callerRows[0]?.name ?? null,
+        // Decided by the server: only a conversation without a driver side is a support call.
+        isSupport: !!conversation && conversation.driverId === null,
+      },
+    });
   } catch (error) {
-    console.error('Error checking incoming calls:', error);
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    return serverError('chat/calls/incoming', error);
   }
 }

@@ -1,488 +1,145 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getServerSession } from 'next-auth';
-import { authOptions } from '@/lib/auth';
-import { db } from '@/lib/db';
-import { orders, orderItems, userLoyaltyPoints, loyaltyPointsHistory, settings, products, productVariants, productInventory, stockMovements, user } from '@/lib/schema';
-import { eq, or, and } from 'drizzle-orm';
-import { v4 as uuidv4 } from 'uuid';
+import { requireUser } from '@/lib/api-auth';
+import { asEnum, asOptionalText, badRequest, readJsonObject, serverError } from '@/lib/api-utils';
+import {
+  ORDER_TYPES,
+  parseAmount,
+  parseContactName,
+  parseContactPhone,
+  parseDeliveryAddress,
+  parseOrderLines,
+  parsePoints,
+  placeOrder,
+  type OrderErrorCode,
+} from '@/lib/order-service';
 
-// Get stock management setting
-async function getStockManagementSettingDirect() {
-  try {
-    const setting = await db
-      .select()
-      .from(settings)
-      .where(eq(settings.key, 'stock_management_enabled'))
-      .limit(1);
-    
-    return setting.length > 0 ? setting[0].value === 'true' : false;
-  } catch (error) {
-    console.error('Error fetching stock management setting:', error);
-    return false;
-  }
-}
+/**
+ * Legacy order endpoint. The storefront places orders through the checkout
+ * server action; this URL is kept for external clients and goes through the
+ * same server-side pricing (lib/order-service.ts).
+ *
+ * Body: { items: [{ productId | id | product.id, variantId?, quantity }],
+ *         orderType?, deliveryAddress?, pickupLocationId?, orderNotes?,
+ *         pointsToRedeem? | pointsRedeemed?, total? }
+ *
+ * Prices, subtotals, fees and discounts in the body are ignored. `total`, if
+ * sent, is only compared with the server's total: a mismatch refuses the order.
+ */
 
-// Get loyalty settings
-async function getLoyaltySettings() {
-  const loyaltySettings = await db
-    .select()
-    .from(settings)
-    .where(
-      or(
-        eq(settings.key, 'loyalty_enabled'),
-        eq(settings.key, 'points_earning_rate'),
-        eq(settings.key, 'points_earning_basis'),
-        eq(settings.key, 'points_redemption_value'),
-        eq(settings.key, 'points_expiry_months'),
-        eq(settings.key, 'points_minimum_order'),
-        eq(settings.key, 'points_max_redemption_percent'),
-        eq(settings.key, 'points_redemption_minimum')
-      )
-    );
-
-  const settingsObj: { [key: string]: any } = {};
-  loyaltySettings.forEach(setting => {
-    let value: any = setting.value;
-    
-    // Convert values based on the setting key
-    if (setting.key === 'loyalty_enabled') {
-      value = value === 'true';
-    } else if (setting.key.includes('rate') || setting.key.includes('value') || setting.key.includes('minimum') || setting.key.includes('percent') || setting.key.includes('months')) {
-      value = parseFloat(value) || 0;
-    }
-    
-    settingsObj[setting.key] = value;
-  });
-
-  return {
-    enabled: settingsObj.loyalty_enabled === true || settingsObj.loyalty_enabled === 'true',
-    earningRate: Number(settingsObj.points_earning_rate) || 1,
-    earningBasis: settingsObj.points_earning_basis || 'subtotal',
-    redemptionValue: Number(settingsObj.points_redemption_value) || 0.01,
-    expiryMonths: Number(settingsObj.points_expiry_months) || 12,
-    minimumOrder: Number(settingsObj.points_minimum_order) || 0,
-    maxRedemptionPercent: Number(settingsObj.points_max_redemption_percent) || 50,
-    redemptionMinimum: Number(settingsObj.points_redemption_minimum) || 100
-  };
-}
-
-// Award loyalty points for an order
-async function awardLoyaltyPoints(userId: string, orderId: string, orderAmount: number, subtotal: number, orderStatus: string) {
-  const settings = await getLoyaltySettings();
-  
-  if (!settings.enabled) {
-    console.log('Loyalty program disabled, skipping points award');
-    return;
-  }
-
-  // Calculate points based on earning basis
-  const baseAmount = settings.earningBasis === 'total' ? orderAmount : subtotal;
-  
-  if (baseAmount < settings.minimumOrder) {
-    console.log(`Order amount ${baseAmount} below minimum ${settings.minimumOrder}, skipping points award`);
-    return;
-  }
-
-  const pointsToAward = Math.floor(baseAmount * settings.earningRate);
-  
-  if (pointsToAward <= 0) {
-    console.log('No points to award');
-    return;
-  }
-
-  // Calculate expiry date
-  const expiresAt = settings.expiryMonths > 0 
-    ? new Date(Date.now() + (settings.expiryMonths * 30 * 24 * 60 * 60 * 1000))
-    : null;
-
-  // Check if user has loyalty points record
-  const existingPoints = await db
-    .select()
-    .from(userLoyaltyPoints)
-    .where(eq(userLoyaltyPoints.userId, userId))
-    .limit(1);
-
-  const status = orderStatus === 'completed' ? 'available' : 'pending';
-  const newBalance = status === 'available' 
-    ? (existingPoints[0]?.availablePoints || 0) + pointsToAward
-    : (existingPoints[0]?.availablePoints || 0);
-
-  if (existingPoints.length > 0) {
-    // Update existing record
-    await db.update(userLoyaltyPoints)
-      .set({
-        totalPointsEarned: (existingPoints[0].totalPointsEarned || 0) + pointsToAward,
-        availablePoints: newBalance,
-        lastEarnedAt: new Date(),
-        updatedAt: new Date()
-      })
-      .where(eq(userLoyaltyPoints.userId, userId));
-  } else {
-    // Create new record
-    await db.insert(userLoyaltyPoints).values({
-      id: uuidv4(),
-      userId,
-      totalPointsEarned: pointsToAward,
-      totalPointsRedeemed: 0,
-      availablePoints: newBalance,
-      lastEarnedAt: new Date(),
-      lastRedeemedAt: null,
-      createdAt: new Date(),
-      updatedAt: new Date()
-    });
-  }
-
-  // Add history record
-  await db.insert(loyaltyPointsHistory).values({
-    id: uuidv4(),
-    userId,
-    orderId,
-    transactionType: 'earned',
-    status,
-    points: pointsToAward,
-    pointsBalance: newBalance,
-    description: `Earned from order #${orderId}`,
-    orderAmount: orderAmount.toString(),
-    discountAmount: null,
-    expiresAt,
-    isExpired: false,
-    processedBy: null,
-    metadata: {
-      earningRate: settings.earningRate,
-      earningBasis: settings.earningBasis,
-      orderAmount,
-      subtotal
-    },
-    createdAt: new Date()
-  });
-
-  console.log(`Awarded ${pointsToAward} points to user ${userId} for order ${orderId} (status: ${status})`);
-}
+// Failures that mean "the request is fine, but the current state of the shop
+// or the account does not allow it" answer 409; malformed requests answer 400.
+const CONFLICT_CODES: ReadonlySet<OrderErrorCode> = new Set<OrderErrorCode>([
+  'PRICE_CHANGED',
+  'ITEM_UNAVAILABLE',
+  'INSUFFICIENT_STOCK',
+  'INSUFFICIENT_POINTS',
+  'ORDER_TYPE_UNAVAILABLE',
+]);
 
 export async function POST(req: NextRequest) {
+  const auth = await requireUser();
+  if (!auth.ok) return auth.response;
+
   try {
-    const session = await getServerSession(authOptions);
-    
-    if (!session?.user?.id) {
-      return NextResponse.json(
-        { success: false, error: 'Authentication required' },
-        { status: 401 }
-      );
+    const body = await readJsonObject(req);
+
+    if (!Array.isArray(body.items) || body.items.length === 0) {
+      return badRequest('Order items are required');
+    }
+    const lines = parseOrderLines(body.items);
+    if (!lines) {
+      return badRequest('Order items are not valid');
     }
 
-    const body = await req.json();
-    const { 
-      items, 
-      total, 
-      subtotal, 
-      paymentMethod = 'cod', 
-      deliveryAddress, 
-      orderNotes,
-      pointsRedeemed = 0,
-      pointsDiscount = 0 
-    } = body;
-
-    // Validate required fields
-    if (!items || items.length === 0) {
-      return NextResponse.json({ error: 'Order items are required' }, { status: 400 });
+    // Delivery is what this endpoint has always created.
+    const orderType = body.orderType === undefined || body.orderType === null ? 'delivery' : asEnum(body.orderType, ORDER_TYPES);
+    if (!orderType) {
+      return badRequest('Invalid order type');
     }
 
-    if (!subtotal || !total) {
-      return NextResponse.json({ error: 'Subtotal and total amount are required' }, { status: 400 });
-    }
-
-    // Generate order number (matching admin logic)
-    const orderNumber = 'ORD-' + Date.now() + '-' + Math.random().toString(36).substr(2, 5).toUpperCase();
-    const orderId = uuidv4();
-
-    // Check if stock management is enabled
-    const stockManagementEnabled = await getStockManagementSettingDirect();
-
-    // Validate inventory for all items before creating order (only if stock management is enabled)
-    if (stockManagementEnabled) {
-      for (const item of items) {
-        const productId = item.product?.id || item.id;
-        const variantId = item.variantId || item.product?.variantId || null;
-        const quantity = item.quantity || 1;
-
-        // Check inventory for this product/variant
-        const inventory = await db
-          .select()
-          .from(productInventory)
-          .where(
-            variantId 
-              ? and(
-                  eq(productInventory.productId, productId),
-                  eq(productInventory.variantId, variantId)
-                )!
-              : eq(productInventory.productId, productId)
-          )
-          .limit(1);
-
-        if (inventory.length === 0) {
-          return NextResponse.json({
-            error: `No inventory record found for ${item.product?.name || item.name}`
-          }, { status: 400 });
-        }
-
-        const availableQuantity = inventory[0].availableQuantity || 0;
-        if (availableQuantity < quantity) {
-          return NextResponse.json({
-            error: `Insufficient stock for ${item.product?.name || item.name}. Available: ${availableQuantity}, Requested: ${quantity}`
-          }, { status: 400 });
-        }
+    let deliveryAddress = null;
+    if (orderType === 'delivery' || orderType === 'shipping') {
+      deliveryAddress = parseDeliveryAddress(body.deliveryAddress);
+      if (!deliveryAddress) {
+        return badRequest('A delivery address is required');
       }
     }
 
-    // Get user email for order  
-    const userQuery = await db
-      .select({ email: user.email })
-      .from(user)
-      .where(eq(user.id, session.user.id))
-      .limit(1);
-    
-    const userEmail = userQuery[0]?.email || session.user.email || '';
+    let pickupLocationId: string | null = null;
+    if (orderType === 'pickup' && body.pickupLocationId !== undefined && body.pickupLocationId !== null && body.pickupLocationId !== '') {
+      if (typeof body.pickupLocationId !== 'string' || body.pickupLocationId.length > 255) {
+        return badRequest('Invalid pickup location');
+      }
+      pickupLocationId = body.pickupLocationId;
+    }
 
-    // Create the order
-    await db.insert(orders).values({
-      id: orderId,
-      orderNumber,
-      userId: session.user.id,
-      email: userEmail,
-      phone: null,
-      status: 'pending',
-      paymentStatus: 'pending',
-      fulfillmentStatus: 'pending',
-      subtotal: subtotal.toString(),
-      taxAmount: ((total || 0) - (subtotal || 0)).toString(),
-      shippingAmount: '0.00',
-      discountAmount: '0.00',
-      totalAmount: total.toString(),
-      currency: 'USD',
-      
-      // Driver assignment fields
-      assignedDriverId: null,
-      deliveryStatus: 'pending',
-      
-      // Loyalty points fields
-      pointsToRedeem: pointsRedeemed || 0,
-      pointsDiscountAmount: pointsDiscount.toString(),
-      
-      // Billing address (same as shipping for now)
-      billingFirstName: session.user.name?.split(' ')[0] || null,
-      billingLastName: session.user.name?.split(' ').slice(1).join(' ') || null,
-      billingAddress1: deliveryAddress?.street || null,
-      billingCity: deliveryAddress?.city || null,
-      billingState: deliveryAddress?.state || null,
-      billingPostalCode: deliveryAddress?.zipCode || null,
-      billingCountry: 'US',
-      
-      // Shipping address
-      shippingFirstName: session.user.name?.split(' ')[0] || null,
-      shippingLastName: session.user.name?.split(' ').slice(1).join(' ') || null,
-      shippingAddress1: deliveryAddress?.street || null,
-      shippingCity: deliveryAddress?.city || null,
-      shippingState: deliveryAddress?.state || null,
-      shippingPostalCode: deliveryAddress?.zipCode || null,
-      shippingCountry: 'US',
-      
-      notes: orderNotes || null,
-      createdAt: new Date(),
-      updatedAt: new Date(),
+    if (body.orderNotes !== undefined && body.orderNotes !== null && typeof body.orderNotes !== 'string') {
+      return badRequest('Invalid order notes');
+    }
+    const orderNotes = asOptionalText(body.orderNotes, 2000);
+
+    const pointsToRedeem = parsePoints(body.pointsToRedeem ?? body.pointsRedeemed);
+    if (pointsToRedeem === null) {
+      return badRequest('Invalid number of points');
+    }
+
+    const expectedTotal = parseAmount(body.total);
+    if (expectedTotal === null && body.total !== undefined && body.total !== null && body.total !== '') {
+      return badRequest('Invalid total');
+    }
+
+    const result = await placeOrder({
+      userId: auth.user.id,
+      lines,
+      orderType,
+      deliveryAddress,
+      pickupLocationId,
+      orderNotes,
+      pointsToRedeem,
+      expectedTotal,
+      contactName: parseContactName(body.contactName),
+      contactPhone: parseContactPhone(body.contactPhone),
+      // This endpoint has always reserved stock when stock management is on.
+      manageStock: true,
     });
 
-    // Create order items and manage inventory
-    for (const item of items) {
-      const orderItemId = uuidv4();
-      const productId = item.product?.id || item.id;
-      const productName = item.product?.name || item.name;
-      const quantity = item.quantity || 1;
-      const price = item.product?.price || item.price || 0;
-
-      // Get cost price and compare price from product or variant at time of sale
-      let costPrice = null;
-      let comparePrice = null;
-      let totalCost = null;
-      
-      // Check both possible locations for variantId
-      const variantId = item.variantId || item.product?.variantId;
-      
-      // Debug logging for variant detection
-      console.log(`Checking variant for ${productName}:`, {
-        itemVariantId: item.variantId,
-        productVariantId: item.product?.variantId,
-        finalVariantId: variantId,
-        selectedAttributes: item.product?.selectedAttributes
-      });
-      
-      try {
-        if (variantId) {
-          // Get cost price and compare price from variant
-          const variant = await db.query.productVariants.findFirst({
-            where: eq(productVariants.id, variantId),
-            columns: { costPrice: true, comparePrice: true }
-          });
-          if (variant?.costPrice) {
-            costPrice = parseFloat(variant.costPrice.toString());
-          }
-          if (variant?.comparePrice) {
-            comparePrice = parseFloat(variant.comparePrice.toString());
-          }
-        } else {
-          // Get cost price and compare price from product
-          const product = await db.query.products.findFirst({
-            where: eq(products.id, productId),
-            columns: { costPrice: true, comparePrice: true }
-          });
-          if (product?.costPrice) {
-            costPrice = parseFloat(product.costPrice.toString());
-          }
-          if (product?.comparePrice) {
-            comparePrice = parseFloat(product.comparePrice.toString());
-          }
-        }
-
-        // Calculate total cost
-        if (costPrice) {
-          totalCost = costPrice * quantity;
-        }
-
-        // Debug logging
-        console.log(`Order item pricing for ${productName}:`, {
-          productId,
-          variantId: variantId,
-          price,
-          costPrice,
-          comparePrice,
-          totalCost
-        });
-      } catch (error) {
-        console.warn(`Failed to get cost price and compare price for item ${productName}:`, error);
+    if (!result.success) {
+      const payload = {
+        success: false,
+        error: result.message,
+        code: result.code,
+        ...(result.totals ? { totals: result.totals } : {}),
+        ...(result.lines ? { lines: result.lines } : {}),
+      };
+      if (result.code === 'ACCOUNT_NOT_ACTIVE') {
+        return NextResponse.json(payload, { status: 403 });
       }
-
-      // Prepare variation attributes for storage
-      let addonData = null;
-      if (item.product?.selectedAttributes || item.addons) {
-        addonData = {
-          selectedAttributes: item.product?.selectedAttributes || {},
-          variantSku: item.product?.variantSku || null,
-          addons: item.addons || []
-        };
+      if (CONFLICT_CODES.has(result.code)) {
+        return NextResponse.json(payload, { status: 409 });
       }
-
-      // Create order item
-      await db.insert(orderItems).values({
-        id: orderItemId,
-        orderId,
-        productId,
-        variantId: variantId || null,
-        productName,
-        variantTitle: item.variantTitle || null,
-        sku: item.sku || item.product?.variantSku || null,
-        quantity,
-        price: price.toString(),
-        costPrice: costPrice?.toString() || null,
-        comparePrice: comparePrice?.toString() || null,
-        totalPrice: (price * quantity).toString(),
-        totalCost: totalCost?.toString() || null,
-        productImage: item.product?.images?.[0] || item.product?.image || null,
-        addons: addonData ? JSON.stringify(addonData) : null,
-        createdAt: new Date(),
-      });
-
-      // Update inventory if stock management is enabled
-      if (stockManagementEnabled) {
-        try {
-          // Find inventory record
-          const inventory = await db
-            .select()
-            .from(productInventory)
-            .where(
-              variantId 
-                ? and(
-                    eq(productInventory.productId, productId),
-                    eq(productInventory.variantId, variantId)
-                  )!
-                : eq(productInventory.productId, productId)
-            )
-            .limit(1);
-
-          if (inventory.length > 0) {
-            const currentInventory = inventory[0];
-            const newQuantity = (currentInventory.quantity || 0) - quantity;
-            const newAvailableQuantity = (currentInventory.availableQuantity || 0) - quantity;
-
-            // Update inventory
-            await db.update(productInventory)
-              .set({
-                quantity: Math.max(0, newQuantity),
-                availableQuantity: Math.max(0, newAvailableQuantity),
-                updatedAt: new Date()
-              })
-              .where(eq(productInventory.id, currentInventory.id));
-
-            // Create stock movement record
-            await db.insert(stockMovements).values({
-              id: uuidv4(),
-              inventoryId: currentInventory.id,
-              productId,
-              variantId: variantId || null,
-              movementType: 'out',
-              quantity: -quantity,
-              previousQuantity: currentInventory.quantity || 0,
-              newQuantity: Math.max(0, newQuantity),
-              reason: 'Order fulfillment',
-              reference: orderNumber,
-              notes: `Order item for order ${orderNumber}`,
-              costPrice: costPrice?.toString() || null,
-              processedBy: session.user.id,
-              createdAt: new Date(),
-            });
-          }
-        } catch (inventoryError) {
-          console.error(`Error updating inventory for ${productName}:`, inventoryError);
-          // Continue with order creation even if inventory update fails
-        }
-      }
+      return NextResponse.json(payload, { status: 400 });
     }
 
-    // Get created order for response
-    const createdOrder = await db
-      .select()
-      .from(orders)
-      .where(eq(orders.id, orderId))
-      .limit(1);
-
-    // Get created items for response
-    const createdItems = await db
-      .select()
-      .from(orderItems)
-      .where(eq(orderItems.orderId, orderId));
-
-    // Award loyalty points
-    if (session.user.id) {
-      console.log(`\n=== LOYALTY POINTS PROCESSING ===`);
-      console.log(`Order: ${orderNumber}, UserId: ${session.user.id}, Status: pending`);
-      console.log(`Total: ${total}, Subtotal: ${subtotal}`);
-      try {
-        await awardLoyaltyPoints(session.user.id, orderId, total, subtotal, 'pending');
-        console.log(`✅ Successfully processed points for user ${session.user.id} for order ${orderNumber}`);
-      } catch (pointsError) {
-        console.error('❌ Error awarding loyalty points:', pointsError);
-        // Don't fail the order creation if points awarding fails
-      }
-      console.log(`=== END LOYALTY POINTS PROCESSING ===\n`);
-    }
-
-    return NextResponse.json({
-      ...createdOrder[0],
-      items: createdItems,
-      orderId: orderId,
-      orderNumber: orderNumber
-    }, { status: 201 });
-
+    // Only what a customer needs: no cost prices, no internal columns.
+    return NextResponse.json(
+      {
+        success: true,
+        id: result.orderId,
+        orderId: result.orderId,
+        orderNumber: result.orderNumber,
+        status: 'pending',
+        subtotal: result.totals.subtotal,
+        deliveryFee: result.totals.deliveryFee,
+        shippingFee: result.totals.shippingFee,
+        pointsRedeemed: result.totals.pointsRedeemed,
+        pointsDiscount: result.totals.pointsDiscount,
+        total: result.totals.total,
+        totalAmount: result.totals.total,
+        pointsEarned: result.pointsEarned,
+      },
+      { status: 201 }
+    );
   } catch (error) {
-    console.error('Error creating order:', error);
-    return NextResponse.json({ error: 'Failed to create order' }, { status: 500 });
+    return serverError('orders:create', error, 'Failed to create order');
   }
 }

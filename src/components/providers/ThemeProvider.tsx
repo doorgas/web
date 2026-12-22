@@ -1,6 +1,6 @@
 'use client'
 
-import { createContext, useContext, useEffect, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 
 interface StoreSettings {
   store_name?: string;
@@ -34,90 +34,108 @@ interface ThemeProviderProps {
   children: React.ReactNode;
 }
 
+const DEFAULT_SETTINGS: StoreSettings = {
+  store_name: 'Store',
+  store_description: 'Welcome to our store',
+  appearance_logo_url: '',
+  appearance_background_color: '#22c55e',
+  appearance_text_color: '#ffffff',
+  logo_url: '',
+  background_color: '#22c55e',
+  text_color: '#ffffff'
+};
+
+const SETTING_KEYS = Object.keys(DEFAULT_SETTINGS) as Array<keyof StoreSettings>;
+
+/** Keep only the known branding keys with string values; null when the answer is unusable. */
+function toStoreSettings(payload: unknown): StoreSettings | null {
+  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return null;
+
+  const source = payload as Record<string, unknown>;
+  const result: StoreSettings = {};
+  for (const key of SETTING_KEYS) {
+    const value = source[key];
+    if (typeof value === 'string') result[key] = value;
+  }
+  return result;
+}
+
+function applyThemeColors(settings: StoreSettings) {
+  const root = document.documentElement;
+
+  // Use new appearance keys with fallback to legacy keys
+  const backgroundColor = settings.appearance_background_color || settings.background_color;
+  const textColor = settings.appearance_text_color || settings.text_color;
+
+  if (backgroundColor) {
+    // Convert hex to HSL for CSS variables
+    const bgColor = hexToHsl(backgroundColor);
+    if (bgColor) {
+      root.style.setProperty('--primary', bgColor);
+      root.style.setProperty('--primary-light', adjustLightness(bgColor, 10));
+      // Update the gradient-primary CSS variable
+      root.style.setProperty('--gradient-primary', `linear-gradient(135deg, hsl(${bgColor}), hsl(${adjustLightness(bgColor, 10)}))`);
+    }
+  }
+
+  if (textColor) {
+    const textColorHsl = hexToHsl(textColor);
+    if (textColorHsl) {
+      root.style.setProperty('--primary-foreground', textColorHsl);
+    }
+  }
+}
+
 export function ThemeProvider({ children }: ThemeProviderProps) {
   const [storeSettings, setStoreSettings] = useState<StoreSettings>({});
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
+    let cancelled = false;
+
     const fetchStoreSettings = async () => {
+      // Any failure (network error, non-OK status, an answer that is not JSON)
+      // quietly falls back to the default branding.
+      let settings: StoreSettings | null = null;
       try {
         const response = await fetch('/api/settings/store');
         if (response.ok) {
-          const settings = await response.json();
-          setStoreSettings(settings);
-          applyThemeColors(settings);
-        } else {
-          // Fallback to default settings if API fails
-          const defaultSettings: StoreSettings = {
-            store_name: 'Store',
-            store_description: 'Welcome to our store',
-            appearance_logo_url: '',
-            appearance_background_color: '#22c55e',
-            appearance_text_color: '#ffffff',
-            logo_url: '',
-            background_color: '#22c55e',
-            text_color: '#ffffff'
-          };
-          setStoreSettings(defaultSettings);
-          applyThemeColors(defaultSettings);
+          settings = toStoreSettings(await response.json());
         }
-      } catch (error) {
-        console.error('Error fetching store settings:', error);
-        // Fallback to default settings
-        const defaultSettings: StoreSettings = {
-          store_name: 'Store',
-          store_description: 'Welcome to our store',
-          appearance_logo_url: '',
-          appearance_background_color: '#22c55e',
-          appearance_text_color: '#ffffff',
-          logo_url: '',
-          background_color: '#22c55e',
-          text_color: '#ffffff'
-        };
-        setStoreSettings(defaultSettings);
-        applyThemeColors(defaultSettings);
-      } finally {
-        setIsLoading(false);
+      } catch {
+        settings = null;
       }
+
+      if (cancelled) return;
+
+      const resolved = settings ?? DEFAULT_SETTINGS;
+      setStoreSettings(resolved);
+      applyThemeColors(resolved);
+      setIsLoading(false);
     };
-    
+
     fetchStoreSettings();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
-  const applyThemeColors = (settings: StoreSettings) => {
-    const root = document.documentElement;
-    
-    // Use new appearance keys with fallback to legacy keys
-    const backgroundColor = settings.appearance_background_color || settings.background_color;
-    const textColor = settings.appearance_text_color || settings.text_color;
-    
-    if (backgroundColor) {
-      // Convert hex to HSL for CSS variables
-      const bgColor = hexToHsl(backgroundColor);
-      if (bgColor) {
-        root.style.setProperty('--primary', bgColor);
-        root.style.setProperty('--primary-light', adjustLightness(bgColor, 10));
-        // Update the gradient-primary CSS variable
-        root.style.setProperty('--gradient-primary', `linear-gradient(135deg, hsl(${bgColor}), hsl(${adjustLightness(bgColor, 10)}))`);
-      }
-    }
-    
-    if (textColor) {
-      const textColorHsl = hexToHsl(textColor);
-      if (textColorHsl) {
-        root.style.setProperty('--primary-foreground', textColorHsl);
-      }
-    }
-  };
+  const updateStoreSettings = useCallback((newSettings: Partial<StoreSettings>) => {
+    setStoreSettings((previous) => {
+      const updated = { ...previous, ...newSettings };
+      applyThemeColors(updated);
+      return updated;
+    });
+  }, []);
 
-  const updateStoreSettings = (newSettings: Partial<StoreSettings>) => {
-    const updated = { ...storeSettings, ...newSettings };
-    setStoreSettings(updated);
-    applyThemeColors(updated);
-  };
+  // A stable value: consumers re-render only when the settings or the loading flag change.
+  const value = useMemo(
+    () => ({ storeSettings, updateStoreSettings, isLoading }),
+    [storeSettings, updateStoreSettings, isLoading]
+  );
 
   return (
-    <ThemeContext.Provider value={{ storeSettings, updateStoreSettings, isLoading }}>
+    <ThemeContext.Provider value={value}>
       {children}
     </ThemeContext.Provider>
   );
@@ -153,8 +171,7 @@ function hexToHsl(hex: string): string | null {
     }
 
     return `${Math.round(h * 360)} ${Math.round(s * 100)}% ${Math.round(l * 100)}%`;
-  } catch (error) {
-    console.error('Error converting hex to HSL:', error);
+  } catch {
     return null;
   }
 }

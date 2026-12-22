@@ -1,194 +1,172 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
-import { products, categories, productInventory, productVariants } from '@/lib/schema';
-import { eq, and, desc, sql } from 'drizzle-orm';
+import { products, categories, productVariants } from '@/lib/schema';
+import { eq, and, desc, inArray, sql } from 'drizzle-orm';
 import { normalizeProductImages, normalizeProductTags } from '@/utils/jsonUtils';
+import { requireUser } from '@/lib/api-auth';
+import { asId, clampInt, serverError } from '@/lib/api-utils';
+
+const CACHE_HEADERS = { 'Cache-Control': 'private, max-age=30' };
+const MAX_OFFSET = 100_000;
+
+type VariantSummary = {
+  totalVariants: number;
+  outOfStockVariants: number;
+  minPrice: number | null;
+  maxPrice: number | null;
+};
+
+const toNumberOrNull = (value: unknown): number | null => {
+  if (value === null || value === undefined) return null;
+  const parsed = typeof value === 'number' ? value : parseFloat(String(value));
+  return Number.isFinite(parsed) ? parsed : null;
+};
+
+function emptyList() {
+  return NextResponse.json({ success: true, data: [], count: 0 }, { headers: CACHE_HEADERS });
+}
 
 export async function GET(req: NextRequest) {
+  const auth = await requireUser();
+  if (!auth.ok) return auth.response;
+
   try {
     const { searchParams } = new URL(req.url);
-    const categoryId = searchParams.get('categoryId');
-    const categorySlug = searchParams.get('category');
-    const limit = parseInt(searchParams.get('limit') || '20');
+    const rawCategoryId = searchParams.get('categoryId');
+    const rawCategorySlug = searchParams.get('category');
+    const limit = clampInt(searchParams.get('limit'), 20, 1, 100);
+    const offset = clampInt(searchParams.get('offset'), 0, 0, MAX_OFFSET);
 
-    let whereConditions = [eq(products.isActive, true)];
+    const whereConditions = [eq(products.isActive, true)];
 
-    // Filter by category if provided
-    if (categoryId) {
-      whereConditions.push(eq(products.categoryId, categoryId));
-    } else if (categorySlug && categorySlug !== 'all') {
-      // First get the category ID from slug
-      const category = await db
-        .select({ id: categories.id })
-        .from(categories)
-        .where(and(
-          eq(categories.slug, categorySlug.toLowerCase()),
-          eq(categories.isActive, true)
-        ))
-        .limit(1);
-
-      if (category.length > 0) {
-        whereConditions.push(eq(products.categoryId, category[0].id));
-      }
+    // Filter by category if provided. A category that is unknown or inactive
+    // matches nothing (it must never fall back to the whole catalogue).
+    if (rawCategoryId) {
+      const categoryId = asId(rawCategoryId);
+      if (!categoryId) return emptyList();
+      whereConditions.push(eq(products.categoryId, categoryId), eq(categories.isActive, true));
+    } else if (rawCategorySlug && rawCategorySlug !== 'all') {
+      const slug = rawCategorySlug.trim().toLowerCase();
+      if (!slug || slug.length > 255) return emptyList();
+      whereConditions.push(eq(categories.slug, slug), eq(categories.isActive, true));
     }
 
-    // Fetch products with category information and inventory
-    const productsWithDetails = await db
+    // Page of products first (no GROUP BY over the whole catalogue) ...
+    const rows = await db
       .select({
-        product: {
-          id: products.id,
-          name: products.name,
-          slug: products.slug,
-          description: products.description,
-          shortDescription: products.shortDescription,
-          price: products.price,
-          comparePrice: products.comparePrice,
-          images: products.images,
-          thc: products.thc,
-          cbd: products.cbd,
-          isActive: products.isActive,
-          isFeatured: products.isFeatured,
-          tags: products.tags,
-          productType: products.productType,
-          outOfStock: products.outOfStock,
-          createdAt: products.createdAt,
-        },
-        category: {
-          id: categories.id,
-          name: categories.name,
-          slug: categories.slug,
-        },
-        // Get inventory info to determine stock status
-        inventory: {
-          totalQuantity: sql<number>`COALESCE(SUM(${productInventory.quantity}), 0)`,
-        },
-        // Get variant stock information for variable products
-        variantStock: {
-          totalVariants: sql<number>`COUNT(CASE WHEN ${products.productType} = 'variable' AND ${productVariants.isActive} = 1 THEN 1 END)`,
-          outOfStockVariants: sql<number>`COUNT(CASE WHEN ${products.productType} = 'variable' AND ${productVariants.isActive} = 1 AND ${productVariants.outOfStock} = 1 THEN 1 END)`,
-        },
-        // Get price range for variable products
-        priceRange: {
-          minPrice: sql<number>`MIN(CASE WHEN ${products.productType} = 'variable' AND ${productVariants.isActive} = 1 THEN ${productVariants.price} END)`,
-          maxPrice: sql<number>`MAX(CASE WHEN ${products.productType} = 'variable' AND ${productVariants.isActive} = 1 THEN ${productVariants.price} END)`,
-        }
+        id: products.id,
+        name: products.name,
+        description: products.description,
+        shortDescription: products.shortDescription,
+        price: products.price,
+        comparePrice: products.comparePrice,
+        images: products.images,
+        thc: products.thc,
+        cbd: products.cbd,
+        isFeatured: products.isFeatured,
+        tags: products.tags,
+        productType: products.productType,
+        outOfStock: products.outOfStock,
+        createdAt: products.createdAt,
+        categoryName: categories.name,
+        categorySlug: categories.slug,
       })
       .from(products)
       .leftJoin(categories, eq(products.categoryId, categories.id))
-      .leftJoin(productInventory, eq(productInventory.productId, products.id))
-      .leftJoin(productVariants, and(
-        eq(productVariants.productId, products.id),
-        eq(productVariants.isActive, true)
-      ))
       .where(and(...whereConditions))
-      .groupBy(products.id, categories.id)
       .orderBy(
-        desc(sql<number>`CASE WHEN ${products.outOfStock} = 0 THEN 1 ELSE 0 END`), // In stock first (only check out_of_stock column)
-        desc(products.isFeatured), 
-        desc(products.createdAt)
+        // In stock first (only the out_of_stock column decides)
+        desc(sql<number>`CASE WHEN ${products.outOfStock} = 0 THEN 1 ELSE 0 END`),
+        desc(products.isFeatured),
+        desc(products.createdAt),
+        products.id
       )
-      .limit(limit);
+      .limit(limit)
+      .offset(offset);
+
+    // ... then one aggregate over the variants of the variable products on this page.
+    const variableIds = rows.filter((row) => row.productType === 'variable').map((row) => row.id);
+    const variantSummaries = new Map<string, VariantSummary>();
+
+    if (variableIds.length > 0) {
+      const summaries = await db
+        .select({
+          productId: productVariants.productId,
+          totalVariants: sql<number>`COUNT(*)`,
+          outOfStockVariants: sql<number>`COUNT(CASE WHEN ${productVariants.outOfStock} = 1 THEN 1 END)`,
+          minPrice: sql<string | null>`MIN(${productVariants.price})`,
+          maxPrice: sql<string | null>`MAX(${productVariants.price})`,
+        })
+        .from(productVariants)
+        .where(and(inArray(productVariants.productId, variableIds), eq(productVariants.isActive, true)))
+        .groupBy(productVariants.productId);
+
+      for (const summary of summaries) {
+        variantSummaries.set(summary.productId, {
+          totalVariants: Number(summary.totalVariants) || 0,
+          outOfStockVariants: Number(summary.outOfStockVariants) || 0,
+          minPrice: toNumberOrNull(summary.minPrice),
+          maxPrice: toNumberOrNull(summary.maxPrice),
+        });
+      }
+    }
 
     // Transform the data to match the frontend Product interface
-    const transformedProducts = productsWithDetails.map(item => {
-      // Parse JSON fields safely
-      let images: string[] = [];
-      let tags: string[] = [];
-      
-      // Parse images using the normalization utility (handles sortOrder)
-      images = normalizeProductImages(item.product.images);
+    const transformedProducts = rows.map((row) => {
+      const images = normalizeProductImages(row.images);
+      const tags = normalizeProductTags(row.tags);
+      const isVariableProduct = row.productType === 'variable';
+      const summary = variantSummaries.get(row.id);
 
-      // Parse tags using the normalization utility
-      tags = normalizeProductTags(item.product.tags);
+      // Variable products: in stock when they have variants and not ALL of them are out of stock.
+      // Simple products: only the outOfStock column decides.
+      const inStock = isVariableProduct
+        ? !!summary && summary.totalVariants > 0 && summary.totalVariants !== summary.outOfStockVariants
+        : row.outOfStock !== true;
 
-      // Calculate stock status based on product type
-      let inStock = false;
-      if (item.product.productType === 'variable') {
-        // For variable products: in stock if has variants and not ALL variants are out of stock
-        const hasVariants = (item.variantStock?.totalVariants || 0) > 0;
-        const allVariantsOutOfStock = hasVariants && 
-          item.variantStock?.totalVariants === item.variantStock?.outOfStockVariants;
-        inStock = hasVariants && !allVariantsOutOfStock;
-        
-        console.log(`=== PRODUCT STOCK DEBUG (${item.product.name}) ===`);
-        console.log('Product Type:', item.product.productType);
-        console.log('Total Variants:', item.variantStock?.totalVariants);
-        console.log('Out of Stock Variants:', item.variantStock?.outOfStockVariants);
-        console.log('Has Variants:', hasVariants);
-        console.log('All Variants Out of Stock:', allVariantsOutOfStock);
-        console.log('Final inStock:', inStock);
-        console.log('Price Range - Min:', item.priceRange?.minPrice, 'Max:', item.priceRange?.maxPrice);
-      } else {
-        // For simple products: only check outOfStock column, ignore inventory
-        const isMarkedOutOfStock = item.product.outOfStock === true;
-        inStock = !isMarkedOutOfStock;
-        
-        console.log(`=== SIMPLE PRODUCT STOCK DEBUG (${item.product.name}) ===`);
-        console.log('Product Type:', item.product.productType);
-        console.log('OutOfStock Column:', item.product.outOfStock);
-        console.log('Is Marked Out of Stock:', isMarkedOutOfStock);
-        console.log('Final inStock:', inStock);
-      }
+      let displayPrice = parseFloat(row.price?.toString() || '0');
+      let minPrice: number | null = null;
+      let maxPrice: number | null = null;
 
-      // Calculate display price for variable products
-      let displayPrice = parseFloat(item.product.price?.toString() || '0');
-      let minPrice = null;
-      let maxPrice = null;
-      let isVariableProduct = item.product.productType === 'variable';
-
-      if (isVariableProduct && item.priceRange?.minPrice && item.priceRange?.maxPrice) {
-        minPrice = parseFloat(item.priceRange.minPrice.toString());
-        maxPrice = parseFloat(item.priceRange.maxPrice.toString());
-        
-        // For variable products, use the minimum price as the main display price
+      if (isVariableProduct && summary?.minPrice && summary?.maxPrice) {
+        minPrice = summary.minPrice;
+        maxPrice = summary.maxPrice;
+        // For variable products the lowest variant price is the display price
         displayPrice = minPrice;
-        
-        console.log('Price Range Calculation:');
-        console.log('- Min Price:', minPrice);
-        console.log('- Max Price:', maxPrice);
-        console.log('- Display Price:', displayPrice);
       }
-      
-      return {
-        id: item.product.id,
-        name: item.product.name,
-        category: item.category?.name || 'Uncategorized',
-        categorySlug: item.category?.slug || 'uncategorized',
-        price: displayPrice,
-        comparePrice: item.product.comparePrice ? parseFloat(item.product.comparePrice.toString()) : null,
-        // Add price range information for variable products
-        minPrice: minPrice,
-        maxPrice: maxPrice,
-        isVariableProduct: isVariableProduct,
-        image: images[0] || null, // First image or null for placeholder
-        images: images,
 
-        description: item.product.shortDescription || item.product.description || '',
-        thc: parseFloat(item.product.thc?.toString() || '0'),
-        cbd: parseFloat(item.product.cbd?.toString() || '0'),
-        strain: tags.find(tag => ['indica', 'sativa', 'hybrid'].includes(tag.toLowerCase())) || 'hybrid',
-        inStock: inStock,
-        isFeatured: item.product.isFeatured || false,
-        tags: tags,
-        createdAt: item.product.createdAt,
+      return {
+        id: row.id,
+        name: row.name,
+        category: row.categoryName || 'Uncategorized',
+        categorySlug: row.categorySlug || 'uncategorized',
+        price: displayPrice,
+        comparePrice: row.comparePrice ? parseFloat(row.comparePrice.toString()) : null,
+        minPrice,
+        maxPrice,
+        isVariableProduct,
+        image: images[0] || null, // First image or null for placeholder
+        images,
+        description: row.shortDescription || row.description || '',
+        thc: parseFloat(row.thc?.toString() || '0'),
+        cbd: parseFloat(row.cbd?.toString() || '0'),
+        strain: tags.find((tag) => ['indica', 'sativa', 'hybrid'].includes(tag.toLowerCase())) || 'hybrid',
+        inStock,
+        isFeatured: row.isFeatured || false,
+        tags,
+        createdAt: row.createdAt,
       };
     });
 
-    return NextResponse.json({
-      success: true,
-      data: transformedProducts,
-      count: transformedProducts.length
-    });
-
-  } catch (error) {
-    console.error('Error fetching products:', error);
     return NextResponse.json(
-      { 
-        success: false, 
-        error: 'Failed to fetch products',
-        details: error instanceof Error ? error.message : 'Unknown error'
+      {
+        success: true,
+        data: transformedProducts,
+        count: transformedProducts.length,
       },
-      { status: 500 }
+      { headers: CACHE_HEADERS }
     );
+  } catch (error) {
+    return serverError('products.list', error, 'Failed to fetch products');
   }
 }

@@ -1,129 +1,148 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getServerSession } from 'next-auth';
-import { authOptions } from '@/lib/auth';
+import { and, eq, inArray } from 'drizzle-orm';
 import { db } from '@/lib/db';
-import { twilioCallSessions, chatConversations } from '@/lib/schema';
-import { eq, and } from 'drizzle-orm';
+import { chatConversations, twilioCallSessions, user } from '@/lib/schema';
+import { forbidden, requireUser } from '@/lib/api-auth';
+import { asEnum, asId, asNumber, badRequest, conflict, notFound, readJsonObject, serverError } from '@/lib/api-utils';
 
-// PATCH /api/chat/calls/[callId] - Update call status (answer, end, etc.)
-export async function PATCH(
-  request: NextRequest,
-  { params }: { params: Promise<{ callId: string }> }
-) {
+const MAX_CALL_SECONDS = 4 * 60 * 60;
+/** Ring timeout (60 s) plus some slack for a tap that was already on its way. */
+const ANSWER_WINDOW_MS = 120_000;
+const RINGING_STATUSES = ['ringing', 'initiated'];
+
+const callColumns = {
+  id: twilioCallSessions.id,
+  conversationId: twilioCallSessions.conversationId,
+  callerId: twilioCallSessions.callerId,
+  receiverId: twilioCallSessions.receiverId,
+  callType: twilioCallSessions.callType,
+  status: twilioCallSessions.status,
+  startedAt: twilioCallSessions.startedAt,
+  endedAt: twilioCallSessions.endedAt,
+  duration: twilioCallSessions.duration,
+  createdAt: twilioCallSessions.createdAt,
+};
+
+/** The call, only when the user is its caller or receiver ("not found" otherwise). */
+async function findCallForParty(callId: string, userId: string) {
+  const [call] = await db.select(callColumns).from(twilioCallSessions).where(eq(twilioCallSessions.id, callId)).limit(1);
+  if (!call || (call.callerId !== userId && call.receiverId !== userId)) return null;
+  return call;
+}
+
+// PATCH /api/chat/calls/[callId] - Answer, decline (missed) or end a call
+//   ringing -> answered   receiver only
+//   ringing -> missed     either party
+//   ringing | answered -> ended   either party
+export async function PATCH(request: NextRequest, { params }: { params: Promise<{ callId: string }> }) {
+  const auth = await requireUser();
+  if (!auth.ok) return auth.response;
+  const userId = auth.user.id;
+
   try {
-    const session = await getServerSession(authOptions);
-    if (!session?.user?.id) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    const callId = asId((await params).callId);
+    if (!callId) return notFound('Call not found');
+
+    const body = await readJsonObject(request);
+    const status = asEnum(body.status, ['answered', 'ended', 'missed'] as const);
+    if (!status) return badRequest('Invalid status');
+
+    let reportedDuration: number | null = null;
+    if (body.duration !== undefined && body.duration !== null) {
+      reportedDuration = asNumber(body.duration, 0, MAX_CALL_SECONDS);
+      if (reportedDuration === null || !Number.isInteger(reportedDuration)) {
+        return badRequest('Invalid duration');
+      }
     }
 
-    const { callId } = await params;
-    const { status, duration } = await request.json();
+    const call = await findCallForParty(callId, userId);
+    if (!call) return notFound('Call not found');
 
-    if (!status) {
-      return NextResponse.json({ error: 'Status is required' }, { status: 400 });
+    // Repeating a transition that already happened (both sides hang up) is fine.
+    if (call.status === status) return NextResponse.json(call);
+
+    const now = new Date();
+    let allowedFrom: string[];
+    let changes: { status: string; startedAt?: Date; endedAt?: Date; duration?: number };
+
+    if (status === 'answered') {
+      if (call.receiverId !== userId) return forbidden('Only the person being called can answer');
+      if (!call.createdAt || now.getTime() - call.createdAt.getTime() > ANSWER_WINDOW_MS) {
+        return conflict('This call is no longer available');
+      }
+      allowedFrom = RINGING_STATUSES;
+      changes = { status, startedAt: now };
+    } else if (status === 'missed') {
+      allowedFrom = RINGING_STATUSES;
+      changes = { status, endedAt: now };
+    } else {
+      allowedFrom = [...RINGING_STATUSES, 'answered'];
+      // The duration is measured here; the client's value is only a fallback
+      // for calls whose start was not recorded by this app.
+      const measured =
+        call.status === 'answered' && call.startedAt
+          ? Math.round((now.getTime() - call.startedAt.getTime()) / 1000)
+          : call.status === 'answered'
+            ? (reportedDuration ?? 0)
+            : 0;
+      changes = { status, endedAt: now, duration: Math.min(Math.max(measured, 0), MAX_CALL_SECONDS) };
     }
 
-    const validStatuses = ['ringing', 'answered', 'ended', 'missed'];
-    if (!validStatuses.includes(status)) {
-      return NextResponse.json({ error: 'Invalid status' }, { status: 400 });
+    if (!call.status || !allowedFrom.includes(call.status)) {
+      return conflict('This call is no longer active');
     }
 
-    // Get the call session
-    const call = await db
-      .select()
-      .from(twilioCallSessions)
-      .where(eq(twilioCallSessions.id, callId))
-      .limit(1);
-
-    if (!call.length) {
-      return NextResponse.json({ error: 'Call not found' }, { status: 404 });
-    }
-
-    const callData = call[0];
-
-    // Verify user has access to this call
-    if (callData.callerId !== session.user.id && callData.receiverId !== session.user.id) {
-      return NextResponse.json({ error: 'Access denied' }, { status: 403 });
-    }
-
-    // Prepare update data
-    const updateData: any = {
-      status,
-      ...(status === 'answered' && { startedAt: new Date() }),
-      ...(status === 'ended' && { 
-        endedAt: new Date(),
-        ...(duration && { duration })
-      }),
-      ...(status === 'missed' && { endedAt: new Date() }),
-    };
-
-    // Update call session
-    await db
+    // Conditional on the state that was just read: a concurrent change wins.
+    const [result] = await db
       .update(twilioCallSessions)
-      .set(updateData)
-      .where(eq(twilioCallSessions.id, callId));
+      .set(changes)
+      .where(and(eq(twilioCallSessions.id, callId), inArray(twilioCallSessions.status, allowedFrom)));
 
-    // Fetch updated call
-    const updatedCall = await db
-      .select()
-      .from(twilioCallSessions)
-      .where(eq(twilioCallSessions.id, callId))
-      .limit(1);
+    if (result.affectedRows === 0) return conflict('This call is no longer active');
 
-    return NextResponse.json(updatedCall[0]);
+    return NextResponse.json({ ...call, ...changes });
   } catch (error) {
-    console.error('Error updating call:', error);
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    return serverError('chat/calls PATCH', error);
   }
 }
 
-// GET /api/chat/calls/[callId] - Get specific call details
-export async function GET(
-  request: NextRequest,
-  { params }: { params: Promise<{ callId: string }> }
-) {
+// GET /api/chat/calls/[callId] - Details of a call the user is part of
+export async function GET(_request: NextRequest, { params }: { params: Promise<{ callId: string }> }) {
+  const auth = await requireUser();
+  if (!auth.ok) return auth.response;
+  const userId = auth.user.id;
+
   try {
-    const session = await getServerSession(authOptions);
-    if (!session?.user?.id) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-    }
+    const callId = asId((await params).callId);
+    if (!callId) return notFound('Call not found');
 
-    const { callId } = await params;
+    const call = await findCallForParty(callId, userId);
+    if (!call) return notFound('Call not found');
 
-    // Get the call session with conversation details
-    const call = await db
-      .select({
-        id: twilioCallSessions.id,
-        conversationId: twilioCallSessions.conversationId,
-        callerId: twilioCallSessions.callerId,
-        receiverId: twilioCallSessions.receiverId,
-        callType: twilioCallSessions.callType,
-        status: twilioCallSessions.status,
-        startedAt: twilioCallSessions.startedAt,
-        endedAt: twilioCallSessions.endedAt,
-        duration: twilioCallSessions.duration,
-        createdAt: twilioCallSessions.createdAt,
-        orderId: chatConversations.orderId,
-      })
-      .from(twilioCallSessions)
-      .leftJoin(chatConversations, eq(twilioCallSessions.conversationId, chatConversations.id))
-      .where(eq(twilioCallSessions.id, callId))
-      .limit(1);
+    const isCaller = call.callerId === userId;
+    const peerId = isCaller ? call.receiverId : call.callerId;
 
-    if (!call.length) {
-      return NextResponse.json({ error: 'Call not found' }, { status: 404 });
-    }
+    const [conversationRows, peerRows] = await Promise.all([
+      db
+        .select({ orderId: chatConversations.orderId, driverId: chatConversations.driverId })
+        .from(chatConversations)
+        .where(eq(chatConversations.id, call.conversationId))
+        .limit(1),
+      db.select({ name: user.name }).from(user).where(eq(user.id, peerId)).limit(1),
+    ]);
 
-    const callData = call[0];
+    const conversation = conversationRows[0];
+    // Decided by the server: a conversation without a driver side is a support chat.
+    const isSupport = !!conversation && conversation.driverId === null;
 
-    // Verify user has access to this call
-    if (callData.callerId !== session.user.id && callData.receiverId !== session.user.id) {
-      return NextResponse.json({ error: 'Access denied' }, { status: 403 });
-    }
-
-    return NextResponse.json(callData);
+    return NextResponse.json({
+      ...call,
+      orderId: conversation?.orderId ?? null,
+      role: isCaller ? 'caller' : 'receiver',
+      isSupport,
+      peerName: isSupport ? 'Support Team' : peerRows[0]?.name || null,
+    });
   } catch (error) {
-    console.error('Error fetching call details:', error);
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    return serverError('chat/calls GET', error);
   }
 }

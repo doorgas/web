@@ -6,9 +6,9 @@ import { SettingsClient } from '@/components/settings/SettingsClient';
 export default async function SettingsPage() {
   const session = await getServerSession(authOptions);
 
-  if (!session) {
-    redirect('/login');
+  if (!session?.user?.id) {
+    redirect('/register');
   }
 
-  return <SettingsClient session={session} />;
+  return <SettingsClient />;
 }

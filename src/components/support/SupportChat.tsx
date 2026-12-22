@@ -28,42 +28,42 @@ const SupportChat: React.FC<SupportChatProps> = ({ userId, userType = 'customer'
   const [selectedOrderId, setSelectedOrderId] = useState<string>('');
   const [loading, setLoading] = useState(true);
   const [starting, setStarting] = useState(false);
+  const [startError, setStartError] = useState<string | null>(null);
 
   useEffect(() => {
-    fetchActiveOrders();
-  }, [userId]);
+    let cancelled = false;
 
-  const fetchActiveOrders = async () => {
-    try {
-      let response;
-      if (userType === 'driver') {
-        // For drivers, fetch their assigned orders
-        response = await fetch('/api/driver/orders');
-      } else {
-        // For customers, fetch their orders
-        response = await fetch(`/api/orders/user/${userId}`);
-      }
-      
-      if (response.ok) {
-        const data = await response.json();
-        if (data.success) {
-          const activeOrders = data.orders.filter((order: Order) => 
-            !['completed', 'cancelled'].includes(order.status)
-          );
-          setOrders(activeOrders);
+    (async () => {
+      try {
+        // Both endpoints answer for the signed-in user only: drivers get the
+        // orders they deliver, customers their own orders.
+        const response = await fetch(
+          userType === 'driver' ? '/api/driver/orders' : `/api/orders/user/${encodeURIComponent(userId)}`
+        );
+        if (cancelled || !response.ok) return;
+
+        const data: { success?: boolean; orders?: Order[] } = await response.json();
+        if (cancelled) return;
+        if (data.success && Array.isArray(data.orders)) {
+          setOrders(data.orders.filter((order) => !['completed', 'cancelled'].includes(order.status)));
         }
+      } catch {
+        console.error('Error fetching orders for support');
+      } finally {
+        if (!cancelled) setLoading(false);
       }
-    } catch (error) {
-      console.error('Error fetching orders:', error);
-    } finally {
-      setLoading(false);
-    }
-  };
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [userId, userType]);
 
   const handleStartSupportChat = async (withOrderId = true) => {
     if (withOrderId && !selectedOrderId) return;
 
     setStarting(true);
+    setStartError(null);
     try {
       const response = await fetch('/api/chat/conversations', {
         method: 'POST',
@@ -71,21 +71,25 @@ const SupportChat: React.FC<SupportChatProps> = ({ userId, userType = 'customer'
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          driverId: null,
           orderId: withOrderId ? selectedOrderId : null,
           isSupport: true,
         }),
       });
 
       if (response.ok) {
-        const data = await response.json();
-        router.push(`/chat/${data.conversation.id}`);
-      } else {
-        const errorData = await response.json();
-        console.error('Failed to create support conversation:', errorData);
+        const data: { conversation?: { id?: unknown } } = await response.json();
+        if (typeof data.conversation?.id === 'string') {
+          router.push(`/chat/${encodeURIComponent(data.conversation.id)}`);
+          return;
+        }
       }
-    } catch (error) {
-      console.error('Error starting support chat:', error);
+      setStartError(
+        response.status === 429
+          ? 'Too many requests. Please try again in a few minutes.'
+          : 'Could not start the support chat. Please try again.'
+      );
+    } catch {
+      setStartError('Could not start the support chat. Please try again.');
     } finally {
       setStarting(false);
     }
@@ -121,6 +125,11 @@ const SupportChat: React.FC<SupportChatProps> = ({ userId, userType = 'customer'
             </CardHeader>
             
             <CardContent className="space-y-6">
+              {startError && (
+                <p className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-700" role="alert">
+                  {startError}
+                </p>
+              )}
               {/* General Support Chat Option */}
               <div className="space-y-4">
                 <div className="p-4 bg-blue-50 rounded-lg border border-blue-200">
@@ -205,7 +214,7 @@ const SupportChat: React.FC<SupportChatProps> = ({ userId, userType = 'customer'
                             <div className="flex justify-between items-center w-full">
                               <span>Order #{order.orderNumber}</span>
                               <span className="text-xs text-muted-foreground ml-2">
-                                ${order.total.toFixed(2)} • {formatDate(order.createdAt)}
+                                ${(Number(order.total) || 0).toFixed(2)} • {formatDate(order.createdAt)}
                               </span>
                             </div>
                           </SelectItem>

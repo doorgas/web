@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { Card } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
@@ -19,19 +19,21 @@ interface Conversation {
   id: string;
   customerId: string;
   driverId: string | null;
+  /** Decided by the server: a conversation with the support team. */
+  isSupport?: boolean;
   orderId: string | null;
   agoraChannelName: string;
   isActive: boolean;
   lastMessageAt: string;
   createdAt: string;
   customerName: string;
-  customerEmail: string;
   driverName: string;
-  driverEmail: string;
   lastMessage: LastMessage | null;
   unreadCount: number;
-  orderNumber?: string;
+  orderNumber?: string | null;
 }
+
+const POLL_INTERVAL_MS = 5000;
 
 interface ChatListProps {
   userId: string;
@@ -42,71 +44,78 @@ const ChatList: React.FC<ChatListProps> = ({ userId }) => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    fetchConversations();
-    
-    // Set up polling for real-time updates every 5 seconds
-    const interval = setInterval(() => {
-      fetchConversations(false); // Don't show loading on polling
-    }, 5000);
+  const inFlightRef = useRef(false);
+  const lastPayloadRef = useRef('');
 
-    // DISABLED: Listen for page visibility changes to refresh when user returns
-    // const handleVisibilityChange = () => {
-    //   if (!document.hidden) {
-    //     // Page became visible, refresh conversations
-    //     fetchConversations(false);
-    //   }
-    // };
-
-    // DISABLED: Listen for window focus to refresh when user returns to the page
-    // const handleWindowFocus = () => {
-    //   fetchConversations(false);
-    // };
-
-    // Listen for storage changes (when messages are marked as read)
-    const handleStorageChange = (e: StorageEvent) => {
-      if (e.key?.startsWith('chat_read_')) {
-        // A conversation was marked as read, refresh the list
-        fetchConversations(false);
-      }
-    };
-
-    // document.addEventListener('visibilitychange', handleVisibilityChange);
-    // window.addEventListener('focus', handleWindowFocus);
-    window.addEventListener('storage', handleStorageChange);
-
-    return () => {
-      clearInterval(interval);
-      // document.removeEventListener('visibilitychange', handleVisibilityChange);
-      // window.removeEventListener('focus', handleWindowFocus);
-      window.removeEventListener('storage', handleStorageChange);
-    };
-  }, []);
-
-  const fetchConversations = async (showLoading = true) => {
+  const fetchConversations = useCallback(async (showLoading = true) => {
+    // Never stack requests: a slow response must not be overtaken by the next poll.
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
     try {
       if (showLoading) {
         setLoading(true);
       }
-      const response = await fetch('/api/chat/conversations');
-      
+      const response = await fetch('/api/chat/conversations', { cache: 'no-store' });
+
       if (!response.ok) {
-        const errorData = await response.text();
-        console.error('API Error:', response.status, errorData);
-        throw new Error(`Failed to fetch conversations: ${response.status} ${errorData}`);
+        throw new Error(`Failed to fetch conversations: ${response.status}`);
       }
 
-      const data = await response.json();
-      setConversations(data.conversations || []);
+      const payload = await response.text();
+      // Nothing changed since the last poll: skip the re-render.
+      if (payload !== lastPayloadRef.current) {
+        const data: { conversations?: Conversation[] } = JSON.parse(payload);
+        setConversations(Array.isArray(data.conversations) ? data.conversations : []);
+        lastPayloadRef.current = payload;
+      }
+      setError(null);
     } catch (error) {
-      console.error('Error fetching conversations:', error);
-      setError('Failed to load conversations');
+      console.error('Error fetching conversations:', error instanceof Error ? error.message : 'unknown error');
+      // A failed background poll keeps the list that is already on screen.
+      if (showLoading || lastPayloadRef.current === '') {
+        setError('Failed to load conversations');
+      }
     } finally {
+      inFlightRef.current = false;
       if (showLoading) {
         setLoading(false);
       }
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    fetchConversations();
+
+    // Poll for updates, but only while the tab is visible.
+    const interval = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        fetchConversations(false);
+      }
+    }, POLL_INTERVAL_MS);
+
+    // Catch up as soon as the user comes back to the tab.
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        fetchConversations(false);
+      }
+    };
+
+    // Another tab marked a conversation as read: refresh the unread badges.
+    const handleStorageChange = (e: StorageEvent) => {
+      if (e.key?.startsWith('chat_read_')) {
+        fetchConversations(false);
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('storage', handleStorageChange);
+
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('storage', handleStorageChange);
+    };
+  }, [fetchConversations]);
 
   const formatTime = (dateString: string) => {
     const date = new Date(dateString);
@@ -124,13 +133,12 @@ const ChatList: React.FC<ChatListProps> = ({ userId }) => {
 
   const getOtherUserInfo = (conversation: Conversation) => {
     const isCustomer = conversation.customerId === userId;
-    // Check if this is a support conversation (null driverId)
-    const isSupportChat = conversation.driverId === null;
+    // The server says whether this is a support conversation (no driver side)
+    const isSupportChat = conversation.isSupport === true;
     return {
       name: isCustomer 
         ? (isSupportChat ? 'Support Team' : conversation.driverName) 
         : conversation.customerName,
-      email: isCustomer ? conversation.driverEmail : conversation.customerEmail,
       role: isCustomer 
         ? (isSupportChat ? 'Support Chat' : 'Driver') 
         : 'Customer',
@@ -199,7 +207,7 @@ const ChatList: React.FC<ChatListProps> = ({ userId }) => {
           return (
             <Link
               key={conversation.id}
-              href={`/chat/${conversation.id}`}
+              href={`/chat/${encodeURIComponent(conversation.id)}`}
               className="block"
             >
               <Card className={`p-4 hover:bg-gray-50 transition-colors ${

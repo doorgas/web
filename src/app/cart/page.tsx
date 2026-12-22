@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect } from 'react';
+import { useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import { useSession } from 'next-auth/react';
 import { Trash2, Plus, Minus } from 'lucide-react';
@@ -9,7 +9,7 @@ import { MobileNav } from '@/components/layout/MobileNav';
 import { Button } from '@/components/ui/button';
 import { ThemedButton } from '@/components/ui/themed-button';
 import { Card, CardContent } from '@/components/ui/card';
-import { useCart } from '@/contexts/CartContext';
+import { useCart, cartItemKey } from '@/contexts/CartContext';
 import { DynamicTitle } from '@/components/DynamicTitle';
 
 export default function CartPage() {
@@ -19,12 +19,10 @@ export default function CartPage() {
 
   // Redirect to register if not authenticated
   useEffect(() => {
-    if (status === 'loading') return; // Still loading
-    if (!session) {
+    if (status === 'unauthenticated') {
       window.location.href = '/register';
-      return;
     }
-  }, [session, status]);
+  }, [status]);
 
   // Show loading while checking authentication
   if (status === 'loading') {
@@ -43,16 +41,17 @@ export default function CartPage() {
     return null;
   }
 
-  const updateItemQuantity = (productId: string, newQuantity: number) => {
-    if (newQuantity === 0) {
-      removeFromCart(productId);
+  // A cart line is a product in one variant: always address it with both ids.
+  const updateItemQuantity = (productId: string, variantId: string | undefined, newQuantity: number) => {
+    if (newQuantity <= 0) {
+      removeFromCart(productId, variantId);
     } else {
-      updateQuantity(productId, newQuantity);
+      updateQuantity(productId, newQuantity, variantId);
     }
   };
 
-  const removeItem = (productId: string) => {
-    removeFromCart(productId);
+  const removeItem = (productId: string, variantId: string | undefined) => {
+    removeFromCart(productId, variantId);
   };
 
   const subtotal = state.total;
@@ -111,12 +110,14 @@ export default function CartPage() {
         {/* Cart Items */}
         <div className="space-y-4">
           {state.items.map((item) => (
-            <Card key={item.product.id} className="overflow-hidden">
+            <Card key={cartItemKey(item)} className="overflow-hidden">
               <CardContent className="p-4">
                 <div className="flex gap-4">
                   <img
                     src={item.product.image}
                     alt={item.product.name}
+                    loading="lazy"
+                    decoding="async"
                     className="w-20 h-20 object-cover rounded-lg"
                   />
                   
@@ -145,7 +146,7 @@ export default function CartPage() {
                       <Button
                         variant="ghost"
                         size="icon"
-                        onClick={() => removeItem(item.product.id)}
+                        onClick={() => removeItem(item.product.id, item.product.variantId)}
                         className="text-destructive hover:text-destructive"
                       >
                         <Trash2 className="h-4 w-4" />
@@ -158,7 +159,7 @@ export default function CartPage() {
                           variant="ghost"
                           size="icon"
                           className="h-8 w-8"
-                          onClick={() => updateItemQuantity(item.product.id, item.quantity - 1)}
+                          onClick={() => updateItemQuantity(item.product.id, item.product.variantId, item.quantity - 1)}
                         >
                           <Minus className="h-4 w-4" />
                         </Button>
@@ -167,7 +168,7 @@ export default function CartPage() {
                           variant="ghost"
                           size="icon"
                           className="h-8 w-8"
-                          onClick={() => updateItemQuantity(item.product.id, item.quantity + 1)}
+                          onClick={() => updateItemQuantity(item.product.id, item.product.variantId, item.quantity + 1)}
                         >
                           <Plus className="h-4 w-4" />
                         </Button>

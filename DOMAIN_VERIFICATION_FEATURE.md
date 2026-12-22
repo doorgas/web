@@ -175,14 +175,14 @@ WHERE websiteDomain = 'example.com'
 ## Security Considerations
 
 ### ✅ Data Protection
-- License keys are masked (shows only first 10 characters)
+- The domain check returns only the account status, the subscription status and the subscription end date; licence keys and contact details are never sent to the browser
 - No sensitive admin credentials exposed
 - CORS headers properly configured
 
 ### ✅ Access Control
-- Available on debug/test pages only
-- No authentication required (for troubleshooting)
-- Rate limiting handled by Next.js
+- `POST /api/debug/check-domain` requires a signed-in session
+- The diagnostic pages (`/debug/*`, `/test-admin-connection`) and the other `/api/debug/*` diagnostics are switched off unless `ENABLE_DEBUG_TOOLS=true` is set
+- Next.js does not rate limit anything by itself. The licence endpoints use the in-memory limiter in `src/lib/rate-limit.ts`, which counts per server instance; put a shared limiter (reverse proxy, WAF or a shared store) in front of the app if a global limit is needed
 
 ### ✅ Error Handling
 - No internal error details exposed to client

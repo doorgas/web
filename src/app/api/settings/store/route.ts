@@ -1,40 +1,47 @@
 import { NextResponse } from 'next/server';
-import { db } from '@/lib/db';
-import { settings } from '@/lib/schema';
-import { eq } from 'drizzle-orm';
+import { getSettingValues } from '@/lib/settings';
 
-// GET - Fetch store settings (read-only, no PUT method since form is removed)
+/**
+ * Public branding of the store (name, logo, colours).
+ *
+ * This endpoint is intentionally reachable without a session: the sign-in page
+ * needs the branding. It therefore returns ONLY the keys listed below and must
+ * never be widened to other rows of the shared settings table.
+ */
+const PUBLIC_KEYS = [
+  'store_name',
+  'store_description',
+  'appearance_logo_url',
+  'appearance_background_color',
+  'appearance_text_color',
+  'logo_url',
+  'background_color',
+  'text_color',
+] as const;
+
+const MAX_VALUE_LENGTH = 2048;
+
+// Always answered at request time (never pre-rendered at build time).
+export const dynamic = 'force-dynamic';
+
+// GET - Fetch public store settings (read-only)
 export async function GET() {
   try {
-    const storeSettings = await db
-      .select()
-      .from(settings)
-      .where(eq(settings.isActive, true));
+    const values = await getSettingValues(PUBLIC_KEYS, { activeOnly: true });
 
-    // Convert to key-value object for easier use
-    const settingsObj = storeSettings.reduce((acc, setting) => {
-      let value: any = setting.value;
-      
-      // Parse JSON values
-      if (setting.type === 'json') {
-        try {
-          value = JSON.parse(setting.value);
-        } catch (e) {
-          console.warn(`Failed to parse JSON for setting ${setting.key}:`, e);
-        }
-      } else if (setting.type === 'boolean') {
-        value = setting.value === 'true';
-      } else if (setting.type === 'number') {
-        value = parseFloat(setting.value);
+    const branding: Partial<Record<(typeof PUBLIC_KEYS)[number], string>> = {};
+    for (const key of PUBLIC_KEYS) {
+      const value = values[key];
+      if (typeof value === 'string' && value.length <= MAX_VALUE_LENGTH) {
+        branding[key] = value;
       }
-      
-      acc[setting.key] = value;
-      return acc;
-    }, {} as Record<string, any>);
+    }
 
-    return NextResponse.json(settingsObj);
+    return NextResponse.json(branding, {
+      headers: { 'Cache-Control': 'public, max-age=60, stale-while-revalidate=300' },
+    });
   } catch (error) {
-    console.error('Error fetching store settings:', error);
+    console.error('[settings.store]', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

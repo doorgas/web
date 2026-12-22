@@ -1,38 +1,45 @@
 'use client'
 
-import { useCart as useCartContext } from '@/contexts/CartContext';
+import { useCallback } from 'react';
+import { cartLineKey, cartItemKey, useCart as useCartContext } from '@/contexts/CartContext';
 import { Product } from '@/types';
-import { useToast } from '@/hooks/use-toast';
+// The module-level toast function: calling useToast() here would subscribe
+// every cart consumer to the toast store and re-render it on every toast.
+import { toast } from '@/hooks/use-toast';
 
 export function useCart() {
   const cart = useCartContext();
-  const { toast } = useToast();
+  const { addToCart, removeFromCart, updateQuantity, clearCart } = cart;
+  const items = cart.state.items;
+  const itemCount = cart.state.itemCount;
+  const cartTotal = cart.state.total;
 
-  const addToCartWithToast = (product: Product, quantity: number = 1) => {
-    cart.addToCart(product, quantity);
-    
+  const addToCartWithToast = useCallback((product: Product, quantity: number = 1) => {
+    addToCart(product, quantity);
+
     toast({
       title: "Added to cart",
       description: `${product.name} has been added to your cart`,
       duration: 2000,
     });
-  };
+  }, [addToCart]);
 
-  const removeFromCartWithToast = (productId: string, productName?: string) => {
-    cart.removeFromCart(productId);
-    
+  const removeFromCartWithToast = useCallback((productId: string, productName?: string, variantId?: string | null) => {
+    removeFromCart(productId, variantId);
+
     toast({
       title: "Removed from cart",
       description: productName ? `${productName} has been removed from your cart` : "Item removed from cart",
       duration: 2000,
     });
-  };
+  }, [removeFromCart]);
 
-  const updateQuantityWithToast = (productId: string, quantity: number, productName?: string) => {
-    const oldQuantity = cart.state.items.find(item => item.product.id === productId)?.quantity || 0;
-    cart.updateQuantity(productId, quantity);
-    
-    if (quantity === 0) {
+  const updateQuantityWithToast = useCallback((productId: string, quantity: number, productName?: string, variantId?: string | null) => {
+    const key = cartLineKey(productId, variantId);
+    const oldQuantity = items.find(item => cartItemKey(item) === key)?.quantity || 0;
+    updateQuantity(productId, quantity, variantId);
+
+    if (quantity <= 0) {
       toast({
         title: "Removed from cart",
         description: productName ? `${productName} has been removed from your cart` : "Item removed from cart",
@@ -46,40 +53,49 @@ export function useCart() {
       });
     } else if (quantity < oldQuantity) {
       toast({
-        title: "Quantity updated", 
+        title: "Quantity updated",
         description: `Decreased quantity to ${quantity}`,
         duration: 1500,
       });
     }
-  };
+  }, [items, updateQuantity]);
 
-  const clearCartWithToast = () => {
-    const itemCount = cart.state.itemCount;
-    cart.clearCart();
-    
+  const clearCartWithToast = useCallback(() => {
+    clearCart();
+
     toast({
       title: "Cart cleared",
       description: `Removed ${itemCount} item${itemCount !== 1 ? 's' : ''} from your cart`,
       duration: 2000,
     });
-  };
+  }, [clearCart, itemCount]);
 
-  const isInCart = (productId: string): boolean => {
-    return cart.state.items.some(item => item.product.id === productId);
-  };
+  // Without a variantId these answer for the product as a whole (all of its
+  // variants in the cart); with one, for that exact cart line.
+  const linesFor = useCallback((productId: string, variantId?: string | null) => {
+    if (variantId === undefined) return items.filter(item => item.product.id === productId);
+    const key = cartLineKey(productId, variantId);
+    return items.filter(item => cartItemKey(item) === key);
+  }, [items]);
 
-  const getItemQuantity = (productId: string): number => {
-    const item = cart.state.items.find(item => item.product.id === productId);
-    return item?.quantity || 0;
-  };
+  const isInCart = useCallback((productId: string, variantId?: string | null): boolean => {
+    return linesFor(productId, variantId).length > 0;
+  }, [linesFor]);
 
-  const getItemSubtotal = (productId: string): number => {
-    const item = cart.state.items.find(item => item.product.id === productId);
-    return item ? item.product.price * item.quantity : 0;
-  };
+  const getItemQuantity = useCallback((productId: string, variantId?: string | null): number => {
+    return linesFor(productId, variantId).reduce((sum, item) => sum + item.quantity, 0);
+  }, [linesFor]);
 
-  const getCartSummary = () => {
-    const subtotal = cart.state.total;
+  const getItemSubtotal = useCallback((productId: string, variantId?: string | null): number => {
+    const cents = linesFor(productId, variantId).reduce(
+      (sum, item) => sum + Math.round(item.product.price * 100) * item.quantity,
+      0
+    );
+    return cents / 100;
+  }, [linesFor]);
+
+  const getCartSummary = useCallback(() => {
+    const subtotal = cartTotal;
     const deliveryFee = subtotal > 0 ? 5.99 : 0;
     const tax = subtotal * 0.08;
     const total = subtotal + deliveryFee + tax;
@@ -89,9 +105,9 @@ export function useCart() {
       deliveryFee,
       tax,
       total,
-      itemCount: cart.state.itemCount,
+      itemCount,
     };
-  };
+  }, [cartTotal, itemCount]);
 
   return {
     // Original cart context methods

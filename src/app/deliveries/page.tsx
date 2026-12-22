@@ -1,13 +1,7 @@
 'use client'
 
-import { getServerSession } from 'next-auth';
-import { authOptions } from '@/lib/auth';
-import { redirect } from 'next/navigation';
-import { db } from '@/lib/db';
-import { user } from '@/lib/schema';
-import { eq } from 'drizzle-orm';
+import { useEffect } from 'react';
 import { useSession } from 'next-auth/react';
-import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { Header } from '@/components/layout/Header';
 import { MobileNav } from '@/components/layout/MobileNav';
@@ -18,44 +12,23 @@ import { HeadphonesIcon } from 'lucide-react';
 export default function DeliveriesPage() {
   const { data: session, status } = useSession();
   const router = useRouter();
-  const [userType, setUserType] = useState<string>('customer');
-  const [loading, setLoading] = useState(true);
+
+  // The role is part of the session; the driver APIs enforce it again on the server.
+  const userId = session?.user?.id;
+  const isDriver = session?.user?.userType === 'driver';
 
   useEffect(() => {
-    const fetchUserType = async () => {
-      if (!session?.user?.id) return;
-      
-      try {
-        const response = await fetch(`/api/user/type?userId=${session.user.id}`);
-        if (response.ok) {
-          const data = await response.json();
-          setUserType(data.userType || 'customer');
-        }
-      } catch (error) {
-        console.error('Error fetching user type:', error);
-      } finally {
-        setLoading(false);
-      }
-    };
-
     if (status === 'loading') return;
-    
-    if (!session) {
-      redirect('/register');
-      return;
+
+    if (status === 'unauthenticated' || !userId) {
+      router.replace('/register');
+    } else if (!isDriver) {
+      // Not a driver: this page is not for them
+      router.replace('/orders');
     }
+  }, [status, userId, isDriver, router]);
 
-    fetchUserType();
-  }, [session, status]);
-
-  // If not a driver, redirect to orders page
-  useEffect(() => {
-    if (!loading && userType !== 'driver') {
-      redirect('/orders');
-    }
-  }, [userType, loading]);
-
-  if (status === 'loading' || loading) {
+  if (status === 'loading' || !session || !userId || !isDriver) {
     return (
       <div className="min-h-screen bg-background pb-20">
         <Header title="Deliveries" />
@@ -68,10 +41,6 @@ export default function DeliveriesPage() {
         <MobileNav userRole="driver" />
       </div>
     );
-  }
-
-  if (!session) {
-    return null; // This should not happen due to redirect, but keeps TypeScript happy
   }
 
   return (

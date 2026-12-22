@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import { Plus, Minus, ShoppingCart, Package } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
@@ -11,9 +11,11 @@ import { useRouter } from 'next/navigation';
 interface ProductCardProps {
   product: Product;
   onAddToCart: (product: Product, quantity: number) => void;
+  /** Load the image right away (cards in the first, visible row); all others load lazily. */
+  eager?: boolean;
 }
 
-export function ProductCard({ product, onAddToCart }: ProductCardProps) {
+function ProductCardComponent({ product, onAddToCart, eager = false }: ProductCardProps) {
   const [quantity, setQuantity] = useState(1);
   const [imageError, setImageError] = useState(false);
   const router = useRouter();
@@ -23,14 +25,11 @@ export function ProductCard({ product, onAddToCart }: ProductCardProps) {
     setQuantity(1);
   };
 
-  const getStrainColor = (strain: string) => {
-    switch (strain) {
-      case 'indica': return 'bg-purple-100 text-purple-800';
-      case 'sativa': return 'bg-orange-100 text-orange-800';
-      case 'hybrid': return 'bg-green-100 text-green-800';
-      default: return 'bg-gray-100 text-gray-800';
-    }
-  };
+  // The description may contain markup from the admin panel; the card shows it as plain text.
+  const plainDescription = useMemo(
+    () => (typeof product.description === 'string' ? product.description.replace(/<[^>]*>/g, '') : ''),
+    [product.description]
+  );
 
   return (
     <Card className="overflow-hidden hover:shadow-card transition-all duration-300 hover:scale-[1.02] bg-gradient-card">
@@ -42,6 +41,8 @@ export function ProductCard({ product, onAddToCart }: ProductCardProps) {
           <img
             src={product.image}
             alt={product.name}
+            loading={eager ? 'eager' : 'lazy'}
+            decoding="async"
             className="w-full h-full object-cover hover:scale-105 transition-transform duration-300"
             onError={() => setImageError(true)}
           />
@@ -67,7 +68,7 @@ export function ProductCard({ product, onAddToCart }: ProductCardProps) {
           <div>
             <h3 className="font-semibold text-lg text-foreground">{product.name}</h3>
             <p className="text-sm text-muted-foreground line-clamp-2">
-              {product.description.replace(/<[^>]*>/g, '')}
+              {plainDescription}
             </p>
           </div>
 
@@ -151,3 +152,5 @@ export function ProductCard({ product, onAddToCart }: ProductCardProps) {
     </Card>
   );
 }
+
+export const ProductCard = memo(ProductCardComponent);

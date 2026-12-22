@@ -19,7 +19,6 @@ Each client site needs to be configured with your admin panel URL:
 ```bash
 # Admin Panel Configuration (REQUIRED)
 ADMIN_PANEL_URL="https://admin.yourcompany.com"
-NEXT_PUBLIC_ADMIN_PANEL_URL="https://admin.yourcompany.com"
 
 # Other configurations...
 DATABASE_URL="mysql://..."
@@ -27,6 +26,8 @@ NEXTAUTH_SECRET="..."
 ```
 
 ### 3. Testing the Connection
+
+> **Note**: the diagnostic pages (`/test-admin-connection`, `/debug/license-test`, `/debug/connection-test`, `/debug/license-debug`) and the `/api/debug/diagnose-connection` and `/api/debug/license-debug` endpoints only work while the deployment sets `ENABLE_DEBUG_TOOLS=true`. Without it they answer 404. Switch the variable off again after troubleshooting.
 
 #### Method 1: Using the Test Page
 1. Visit `/test-admin-connection` on any client site
@@ -78,9 +79,9 @@ Client Site ──→ Admin Panel
 - `GET /api/saas/test` - SaaS system test
 
 #### Client Site APIs:
-- `POST /api/debug/verify-license` - Debug license verification
-- `GET /api/debug/test-license-connection` - Test admin panel connection
-- `GET /api/debug/diagnose-connection` - Detailed connection diagnostics
+- `POST /api/debug/verify-license` - License verification used by `/license-setup` (rate limited)
+- `GET /api/debug/test-license-connection` - Admin panel reachability check used by `/license-setup` (rate limited)
+- `GET /api/debug/diagnose-connection` - Connection diagnostics (only with `ENABLE_DEBUG_TOOLS=true`)
 
 ### 7. Security Features
 
@@ -128,18 +129,18 @@ Client Site ──→ Admin Panel
 
 ## Test URLs
 
-Once deployed, test these URLs (accessible without license verification):
-- `https://client-domain.com/test-admin-connection` - Connection test + Domain verification
-- `https://client-domain.com/debug/license-test` - License verification test  
-- `https://client-domain.com/debug/connection-test` - Connection diagnostics
-- `https://client-domain.com/license-setup` - License setup
+Once deployed, test these URLs:
+- `https://client-domain.com/license-setup` - License setup (always available)
+- `https://client-domain.com/test-admin-connection` - Connection test + Domain verification (only with `ENABLE_DEBUG_TOOLS=true`)
+- `https://client-domain.com/debug/license-test` - License verification test (only with `ENABLE_DEBUG_TOOLS=true`)
+- `https://client-domain.com/debug/connection-test` - Connection diagnostics (only with `ENABLE_DEBUG_TOOLS=true`)
 
 ### Domain Verification Feature
 
 The `/test-admin-connection` page now includes a **Domain Database Check** feature that:
 
 ✅ **Checks if the current domain exists in the admin panel's SAAS clients database**
-✅ **Shows complete client information if found** (company, contact, status, subscription, license key)
+✅ **Shows the account status, subscription status and subscription end date if found**
 ✅ **Provides detailed troubleshooting** if domain is not found
 ✅ **Supports exact and partial domain matching**
 
@@ -147,10 +148,10 @@ The `/test-admin-connection` page now includes a **Domain Database Check** featu
 1. Visit `/test-admin-connection` 
 2. Click "Check Domain in Admin Database"
 3. View results:
-   - **Domain Found**: Shows complete SAAS client details
+   - **Domain Found**: Shows the account and subscription status
    - **Domain Not Found**: Shows troubleshooting suggestions
 
-**Note**: All debug and test URLs are accessible without authentication or license verification for troubleshooting purposes.
+**Note**: The debug and test URLs are switched off by default. They only work while `ENABLE_DEBUG_TOOLS=true` is set, and the domain check additionally requires a signed-in session.
 
 ## Support
 

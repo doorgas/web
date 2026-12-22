@@ -13,17 +13,27 @@ import {
   AlertTriangle,
   ExternalLink 
 } from 'lucide-react';
-import { validateLicense, getStoredLicenseStatus } from '@/lib/license';
+import { validateLicense } from '@/lib/license';
 
 export default function LicenseInvalidPage() {
   const router = useRouter();
   const [loading, setLoading] = useState(false);
-  const [licenseStatus, setLicenseStatus] = useState<any>(null);
+  const [licenseError, setLicenseError] = useState<string | null>(null);
   const [retryCount, setRetryCount] = useState(0);
 
+  // Show why the licence was rejected (the check is shared with the guards, so this is cheap).
   useEffect(() => {
-    const status = getStoredLicenseStatus();
-    setLicenseStatus(status);
+    let cancelled = false;
+
+    validateLicense().then((result) => {
+      if (!cancelled && !result.isValid && !result.indeterminate) {
+        setLicenseError(result.error ?? null);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const handleRetryValidation = async () => {
@@ -31,15 +41,12 @@ export default function LicenseInvalidPage() {
     setRetryCount(prev => prev + 1);
 
     try {
-      const result = await validateLicense();
-      
+      const result = await validateLicense({ force: true });
+
       if (result.isValid) {
         router.push('/');
-        // router.refresh(); // DISABLED: Prevent automatic refresh
       } else {
-        // Update license status display
-        const updatedStatus = getStoredLicenseStatus();
-        setLicenseStatus(updatedStatus);
+        setLicenseError(result.error ?? null);
       }
     } catch (error) {
       console.error('License validation error:', error);
@@ -49,54 +56,46 @@ export default function LicenseInvalidPage() {
   };
 
   const handleReconfigureLicense = () => {
-    // Clear stored license data
-    if (typeof window !== 'undefined') {
-      localStorage.removeItem('saas_license_status');
-      document.cookie = 'license_key=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT';
-    }
-    
     router.push('/license-setup');
   };
 
+  const normalizedError = licenseError?.toLowerCase() ?? '';
+
   const getErrorMessage = () => {
-    if (!licenseStatus?.error) {
+    if (!licenseError) {
       return 'Your license could not be verified. Please contact your administrator.';
     }
 
-    const error = licenseStatus.error;
-    
-    if (error.includes('expired')) {
+    if (normalizedError.includes('expired')) {
       return 'Your license has expired. Please renew your subscription to continue using this service.';
     }
-    
-    if (error.includes('suspended')) {
+
+    if (normalizedError.includes('suspended')) {
       return 'Your license has been suspended. Please contact your administrator for assistance.';
     }
-    
-    if (error.includes('domain')) {
+
+    if (normalizedError.includes('domain')) {
       return 'This domain is not authorized for your license. Please contact your administrator to update your domain settings.';
     }
-    
-    if (error.includes('not found')) {
+
+    if (normalizedError.includes('not found') || normalizedError.includes('invalid license key')) {
       return 'The license key is invalid or not found. Please check your license key and try again.';
     }
-    
-    return error;
+
+    return licenseError;
   };
 
   const getStatusIcon = () => {
-    if (licenseStatus?.error?.includes('expired')) {
+    if (normalizedError.includes('expired')) {
       return <Clock className="w-8 h-8 text-orange-600" />;
     }
-    
-    if (licenseStatus?.error?.includes('suspended')) {
+
+    if (normalizedError.includes('suspended')) {
       return <AlertTriangle className="w-8 h-8 text-red-600" />;
     }
-    
+
     return <ShieldX className="w-8 h-8 text-red-600" />;
   };
-
-  const isInGracePeriod = licenseStatus?.gracePeriodExpiry && Date.now() < licenseStatus.gracePeriodExpiry;
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-red-50 to-rose-100 flex items-center justify-center p-4">
@@ -120,41 +119,6 @@ export default function LicenseInvalidPage() {
               {getErrorMessage()}
             </AlertDescription>
           </Alert>
-
-          {isInGracePeriod && (
-            <Alert className="border-orange-200 bg-orange-50">
-              <Clock className="h-4 w-4 text-orange-600" />
-              <AlertDescription className="text-orange-700">
-                <strong>Grace Period Active:</strong> You have temporary access until{' '}
-                {new Date(licenseStatus.gracePeriodExpiry).toLocaleString()}.
-                Please resolve the license issue as soon as possible.
-              </AlertDescription>
-            </Alert>
-          )}
-
-          {licenseStatus && (
-            <div className="bg-gray-50 p-4 rounded-lg space-y-2 text-sm">
-              <h4 className="font-medium text-gray-900">License Details</h4>
-              <div className="grid grid-cols-2 gap-2">
-                <span className="text-gray-600">License Key:</span>
-                <span className="font-mono text-xs">
-                  {licenseStatus.licenseKey ? 
-                    `${licenseStatus.licenseKey.substring(0, 8)}...` : 
-                    'Not found'
-                  }
-                </span>
-                <span className="text-gray-600">Last Verified:</span>
-                <span>
-                  {licenseStatus.lastVerified ? 
-                    new Date(licenseStatus.lastVerified).toLocaleString() : 
-                    'Never'
-                  }
-                </span>
-                <span className="text-gray-600">Status:</span>
-                <span className="text-red-600 font-medium">Invalid</span>
-              </div>
-            </div>
-          )}
 
           <div className="space-y-3">
             <Button 

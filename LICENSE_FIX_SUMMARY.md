@@ -36,11 +36,12 @@ The license system was checking cookies/localStorage which only worked in the br
 ## Deployment Steps
 
 ### 1. Add Environment Variables to Vercel
+Real values belong in the hosting dashboard only, never in this repository.
 ```
-ADMIN_DB_HOST=82.197.82.184
-ADMIN_DB_USER=u564818703_fldeup
-ADMIN_DB_PASS=AlAQOh3Ys
-ADMIN_DB_NAME=u564818703_fldeup
+ADMIN_DB_HOST=your-database-host
+ADMIN_DB_USER=your-database-user
+ADMIN_DB_PASS=your-database-password
+ADMIN_DB_NAME=your-database-name
 ```
 
 ### 2. Verify Database Schema

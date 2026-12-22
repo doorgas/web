@@ -1,12 +1,10 @@
 'use client';
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Card } from '@/components/ui/card';
 import { ArrowLeft, Send, User } from 'lucide-react';
-import { useChat } from '@/contexts/ChatContext';
 import VoiceCallControls from '@/components/chat/VoiceCallControls';
 
 interface Message {
@@ -19,7 +17,16 @@ interface Message {
   isRead: boolean;
   createdAt: string;
   senderName: string;
-  senderEmail: string;
+}
+
+interface ConversationInfo {
+  id: string;
+  customerId: string;
+  driverId: string | null;
+  isSupport?: boolean;
+  customerName: string;
+  driverName: string;
+  orderNumber?: string | null;
 }
 
 interface ChatRoomProps {
@@ -27,134 +34,33 @@ interface ChatRoomProps {
   userId: string;
 }
 
+const POLL_INTERVAL_MS = 4000;
+const MAX_MESSAGE_LENGTH = 2000;
+
+const isMessage = (value: unknown): value is Message =>
+  typeof value === 'object' && value !== null && typeof (value as Message).id === 'string';
+
 const ChatRoom: React.FC<ChatRoomProps> = ({ conversationId, userId }) => {
   const router = useRouter();
   const [messages, setMessages] = useState<Message[]>([]);
   const [newMessage, setNewMessage] = useState('');
   const [loading, setLoading] = useState(true);
   const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
   const [otherUserName, setOtherUserName] = useState('');
   const [otherUserRole, setOtherUserRole] = useState('');
   const [orderNumber, setOrderNumber] = useState('');
-  const [channelName, setChannelName] = useState('');
-  const [conversationCustomerId, setConversationCustomerId] = useState<string | null>(null);
-  const [conversationDriverId, setConversationDriverId] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
-  const [lastMessageId, setLastMessageId] = useState<string | null>(null);
-  
-  const { joinChannel, leaveChannel, sendMessage: sendAgoraMessage, onMessageReceived } = useChat();
 
-  const sanitizeIdentityPart = (value: string) => value.replace(/[^A-Za-z0-9_]/g, '_').slice(0, 110);
+  // Refs, so the poll timer is created once and not rebuilt for every message.
+  const knownIdsRef = useRef<Set<string>>(new Set());
+  const lastPolledIdRef = useRef<string | null>(null);
+  const pollInFlightRef = useRef(false);
+  const initialScrollDoneRef = useRef(false);
 
-  const toIdentity = (() => {
-    // Support chat (driverId null) → ring shared support identity
-    if (conversationDriverId === null) return 'support';
-    if (!conversationCustomerId || !conversationDriverId) return '';
-    const isCustomer = conversationCustomerId === userId;
-    return isCustomer
-      ? `driver_${sanitizeIdentityPart(conversationDriverId)}`.slice(0, 121)
-      : `user_${sanitizeIdentityPart(conversationCustomerId)}`.slice(0, 121);
-  })();
+  const conversationQuery = encodeURIComponent(conversationId);
 
-  // Scroll to bottom function
-  const scrollToBottom = (smooth = true) => {
-    messagesEndRef.current?.scrollIntoView({ 
-      behavior: smooth ? 'smooth' : 'auto' 
-    });
-  };
-
-  useEffect(() => {
-    fetchMessages();
-    
-    return () => {
-      leaveChannel();
-    };
-  }, [conversationId]);
-
-  // Mark messages as read when component mounts or conversation changes
-  useEffect(() => {
-    if (conversationId) {
-      markMessagesAsRead();
-    }
-  }, [conversationId]);
-
-  // Also mark messages as read when new messages arrive (real-time)
-  useEffect(() => {
-    if (messages.length > 0) {
-      markMessagesAsRead();
-    }
-  }, [messages.length]);
-
-  // Scroll to bottom when messages change
-  useEffect(() => {
-    scrollToBottom();
-  }, [messages]);
-
-  // Scroll to bottom when loading completes (instant scroll for initial load)
-  useEffect(() => {
-    if (!loading && messages.length > 0) {
-      // Use setTimeout to ensure DOM has updated, instant scroll for initial load
-      setTimeout(() => {
-        scrollToBottom(false); // Instant scroll on initial load
-      }, 100);
-    }
-  }, [loading]);
-
-  // Polling for new messages every 3 seconds
-  useEffect(() => {
-    if (!conversationId || loading) return;
-
-    const pollForMessages = async () => {
-      try {
-        // Only fetch messages after the last known message
-        const url = lastMessageId 
-          ? `/api/chat/messages?conversationId=${conversationId}&afterMessageId=${lastMessageId}&limit=50`
-          : `/api/chat/messages?conversationId=${conversationId}&limit=50`;
-          
-        const response = await fetch(url);
-        
-        if (response.ok) {
-          const data = await response.json();
-          const newMessages = data.messages || [];
-          
-          if (newMessages.length > 0) {
-            // Filter out messages that already exist to prevent duplicates
-            setMessages(prev => {
-              const existingIds = new Set(prev.map(msg => msg.id));
-              const uniqueNewMessages = newMessages.filter((msg: any) => !existingIds.has(msg.id));
-              return [...prev, ...uniqueNewMessages];
-            });
-            
-            // Update last message ID
-            const latestMessageId = newMessages[newMessages.length - 1]?.id;
-            setLastMessageId(latestMessageId);
-          }
-        }
-      } catch (error) {
-        console.error('Error polling for messages:', error);
-      }
-    };
-
-    // Initial poll after component loads
-    const initialTimer = setTimeout(pollForMessages, 2000);
-    
-    // Set up polling interval
-    const interval = setInterval(pollForMessages, 3000);
-
-    return () => {
-      clearTimeout(initialTimer);
-      clearInterval(interval);
-    };
-  }, [conversationId, loading, lastMessageId]);
-
-  useEffect(() => {
-    scrollToBottom();
-  }, [messages]);
-
-  // TODO: Real-time message listener will be implemented when Agora RTM is working
-  // For now, messages will only update when the component re-fetches or user sends a message
-
-  const markMessagesAsRead = async () => {
+  const markMessagesAsRead = useCallback(async () => {
     try {
       await fetch('/api/chat/messages/mark-read', {
         method: 'PUT',
@@ -165,80 +71,160 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ conversationId, userId }) => {
           conversationId,
         }),
       });
-      
-      // Signal that messages have been read for this conversation
+
+      // Signal other tabs (the conversation list) that this conversation was read
       localStorage.setItem(`chat_read_${conversationId}`, Date.now().toString());
-    } catch (error) {
-      console.error('Error marking messages as read:', error);
+    } catch {
+      // Not critical: the next batch of messages tries again.
     }
-  };
+  }, [conversationId]);
 
-  const fetchMessages = async () => {
-    try {
-      setLoading(true);
-      
-      // Fetch messages
-      const messagesResponse = await fetch(
-        `/api/chat/messages?conversationId=${conversationId}`
-      );
-      
-      if (!messagesResponse.ok) {
-        throw new Error('Failed to fetch messages');
-      }
+  /** Append the messages that are not on screen yet; returns how many were new. */
+  const appendMessages = useCallback((incoming: Message[]) => {
+    const fresh = incoming.filter((msg) => !knownIdsRef.current.has(msg.id));
+    if (fresh.length === 0) return fresh;
+    fresh.forEach((msg) => knownIdsRef.current.add(msg.id));
+    setMessages((prev) => [...prev, ...fresh]);
+    return fresh;
+  }, []);
 
-      const messagesData = await messagesResponse.json();
-      const fetchedMessages = messagesData.messages || [];
-      setMessages(fetchedMessages);
-      
-      // Set the last message ID for polling
-      if (fetchedMessages.length > 0) {
-        setLastMessageId(fetchedMessages[fetchedMessages.length - 1].id);
-      }
+  // Initial load: the messages and this one conversation's details, in parallel.
+  useEffect(() => {
+    let cancelled = false;
 
-      // Get conversation info to set up Agora channel
-      const conversationsResponse = await fetch('/api/chat/conversations');
-      if (conversationsResponse.ok) {
-        const conversationsData = await conversationsResponse.json();
-        const conversation = conversationsData.conversations?.find(
-          (conv: any) => conv.id === conversationId
-        );
-        
-        if (conversation) {
-          setChannelName(conversation.agoraChannelName);
-          setConversationCustomerId(conversation.customerId ?? null);
-          setConversationDriverId(conversation.driverId ?? null);
-          const isCustomer = conversation.customerId === userId;
-          // Check if this is a support conversation (null driverId)
-          const isSupportChat = conversation.driverId === null;
-          setOtherUserName(
-            isCustomer 
-              ? (isSupportChat ? 'Support Team' : conversation.driverName) 
-              : conversation.customerName
-          );
-          setOtherUserRole(
-            isCustomer 
-              ? (isSupportChat ? 'Support Chat' : 'Driver')
-              : 'Customer'
-          );
-          setOrderNumber(conversation.orderNumber || '');
-          
-          // Join Agora RTM channel
-          await joinChannel(conversation.agoraChannelName);
+    knownIdsRef.current = new Set();
+    lastPolledIdRef.current = null;
+    initialScrollDoneRef.current = false;
+    setMessages([]);
+    setLoading(true);
+
+    (async () => {
+      try {
+        const [messagesResponse, conversationResponse] = await Promise.all([
+          fetch(`/api/chat/messages?conversationId=${conversationQuery}`, { cache: 'no-store' }),
+          fetch(`/api/chat/conversations?id=${conversationQuery}`, { cache: 'no-store' }),
+        ]);
+        if (cancelled) return;
+
+        if (conversationResponse.ok) {
+          const data: { conversations?: ConversationInfo[] } = await conversationResponse.json();
+          const conversation = data.conversations?.find((conv) => conv.id === conversationId);
+          if (cancelled) return;
+
+          if (conversation) {
+            const isCustomer = conversation.customerId === userId;
+            // The server says whether this is a support conversation (no driver side)
+            const isSupportChat = conversation.isSupport === true;
+            setOtherUserName(
+              isCustomer
+                ? (isSupportChat ? 'Support Team' : conversation.driverName)
+                : conversation.customerName
+            );
+            setOtherUserRole(
+              isCustomer
+                ? (isSupportChat ? 'Support Chat' : 'Driver')
+                : 'Customer'
+            );
+            setOrderNumber(conversation.orderNumber || '');
+          }
         }
+
+        if (!messagesResponse.ok) {
+          throw new Error('Failed to fetch messages');
+        }
+
+        const messagesData: { messages?: unknown } = await messagesResponse.json();
+        if (cancelled) return;
+        const fetched = Array.isArray(messagesData.messages) ? messagesData.messages.filter(isMessage) : [];
+
+        knownIdsRef.current = new Set(fetched.map((msg) => msg.id));
+        lastPolledIdRef.current = fetched.length > 0 ? fetched[fetched.length - 1].id : null;
+        setMessages(fetched);
+
+        if (fetched.some((msg) => msg.senderId !== userId && !msg.isRead)) {
+          markMessagesAsRead();
+        }
+      } catch (error) {
+        console.error('Error fetching messages:', error instanceof Error ? error.message : 'unknown error');
+      } finally {
+        if (!cancelled) setLoading(false);
       }
-    } catch (error) {
-      console.error('Error fetching messages:', error);
-    } finally {
-      setLoading(false);
-    }
-  };
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [conversationId, conversationQuery, userId, markMessagesAsRead]);
+
+  // Poll for new messages: only while the tab is visible and never while the
+  // previous request is still running.
+  useEffect(() => {
+    if (loading) return;
+
+    let cancelled = false;
+
+    const pollForMessages = async () => {
+      if (cancelled || pollInFlightRef.current) return;
+      if (document.visibilityState !== 'visible') return;
+
+      pollInFlightRef.current = true;
+      try {
+        const after = lastPolledIdRef.current;
+        const url = after
+          ? `/api/chat/messages?conversationId=${conversationQuery}&afterMessageId=${encodeURIComponent(after)}&limit=50`
+          : `/api/chat/messages?conversationId=${conversationQuery}&limit=50`;
+
+        const response = await fetch(url, { cache: 'no-store' });
+        if (cancelled || !response.ok) return;
+
+        const data: { messages?: unknown } = await response.json();
+        if (cancelled) return;
+        const received = Array.isArray(data.messages) ? data.messages.filter(isMessage) : [];
+        if (received.length === 0) return;
+
+        // The server answers oldest first: the last one is the next poll's anchor.
+        lastPolledIdRef.current = received[received.length - 1].id;
+
+        // Messages already on screen are dropped; nothing new means no re-render.
+        const fresh = appendMessages(received);
+        if (fresh.some((msg) => msg.senderId !== userId)) {
+          markMessagesAsRead();
+        }
+      } catch {
+        // Network hiccup: the next tick tries again.
+      } finally {
+        pollInFlightRef.current = false;
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') pollForMessages();
+    };
+
+    const interval = setInterval(pollForMessages, POLL_INTERVAL_MS);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [conversationQuery, loading, userId, appendMessages, markMessagesAsRead]);
+
+  // Scroll to the newest message: instantly after the first load, smoothly afterwards.
+  useEffect(() => {
+    if (loading || messages.length === 0) return;
+    messagesEndRef.current?.scrollIntoView({ behavior: initialScrollDoneRef.current ? 'smooth' : 'auto' });
+    initialScrollDoneRef.current = true;
+  }, [loading, messages.length]);
 
   const handleSendMessage = async () => {
-    if (!newMessage.trim() || sending) return;
+    const text = newMessage.trim();
+    if (!text || sending) return;
 
     setSending(true);
+    setSendError(null);
     try {
-      // Send via API (for persistence)
       const response = await fetch('/api/chat/messages', {
         method: 'POST',
         headers: {
@@ -246,34 +232,31 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ conversationId, userId }) => {
         },
         body: JSON.stringify({
           conversationId,
-          message: newMessage.trim(),
+          message: text,
           messageType: 'text',
         }),
       });
 
       if (!response.ok) {
-        throw new Error('Failed to send message');
+        setSendError(
+          response.status === 429
+            ? 'You are sending messages too quickly. Please wait a moment.'
+            : response.status === 403
+              ? 'This conversation is closed.'
+              : 'Message could not be sent. Please try again.'
+        );
+        return;
       }
 
-      const data = await response.json();
-      
-      // Add message to local state
-      setMessages(prev => [...prev, data.message]);
-      
-      // Update last message ID to prevent duplicate polling
-      setLastMessageId(data.message.id);
-      
-      // Send via Agora RTM for real-time delivery
-      await sendAgoraMessage(newMessage.trim());
-      
+      const data: { message?: unknown } = await response.json();
+
+      // The poll anchor is left alone, so a message the other side wrote just
+      // before this one is still picked up by the next poll.
+      if (isMessage(data.message)) appendMessages([data.message]);
+
       setNewMessage('');
-      
-      // Scroll to bottom after sending
-      setTimeout(() => {
-        scrollToBottom();
-      }, 100);
-    } catch (error) {
-      console.error('Error sending message:', error);
+    } catch {
+      setSendError('Message could not be sent. Please try again.');
     } finally {
       setSending(false);
     }
@@ -363,7 +346,6 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ conversationId, userId }) => {
         <div className="ml-auto">
           <VoiceCallControls
             conversationId={conversationId}
-            toIdentity={toIdentity}
             toLabel={otherUserName || 'Support'}
           />
         </div>
@@ -413,12 +395,16 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ conversationId, userId }) => {
 
       {/* Message Input */}
       <div className="bg-white border-t border-gray-200 p-4">
+        {sendError && (
+          <p className="mb-2 text-xs text-red-600" role="alert">{sendError}</p>
+        )}
         <div className="flex items-center space-x-2">
           <Input
             value={newMessage}
             onChange={(e) => setNewMessage(e.target.value)}
             onKeyPress={handleKeyPress}
             placeholder="Type a message..."
+            maxLength={MAX_MESSAGE_LENGTH}
             className="flex-1"
             disabled={sending}
           />

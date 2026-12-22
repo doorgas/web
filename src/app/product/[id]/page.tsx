@@ -1,6 +1,7 @@
 'use client'
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
+import DOMPurify from 'dompurify';
 import { useParams, useRouter } from 'next/navigation';
 import { useSession } from 'next-auth/react';
 import { Header } from '@/components/layout/Header';
@@ -12,7 +13,7 @@ import { Separator } from '@/components/ui/separator';
 import { useCart } from '@/hooks/useCart';
 import { useToast } from '@/hooks/use-toast';
 import { VariationSelectorV2 } from '@/components/products/VariationSelectorV2';
-import { PriceMatrixEntry } from '@/hooks/useProductVariants';
+import type { PriceMatrixEntry } from '@/hooks/useProductVariants';
 import { 
   Plus, 
   Minus, 
@@ -64,6 +65,16 @@ interface ProductDetails {
   };
 }
 
+// Product descriptions are rich text written in the admin panel. They are
+// rendered as HTML, so they are sanitised first: DOMPurify's defaults drop
+// scripts and every event-handler attribute; styling, forms, frames and form
+// controls are removed as well.
+const DESCRIPTION_SANITIZE_OPTIONS = {
+  USE_PROFILES: { html: true },
+  FORBID_TAGS: ['style', 'form', 'iframe', 'input', 'button', 'textarea', 'select', 'option'],
+  FORBID_ATTR: ['style'],
+};
+
 export default function ProductDetails() {
   const { data: session, status } = useSession();
   const params = useParams();
@@ -76,44 +87,62 @@ export default function ProductDetails() {
   const [imageErrors, setImageErrors] = useState<Set<number>>(new Set());
   const [selectedVariant, setSelectedVariant] = useState<PriceMatrixEntry | null>(null);
   const [selectedAttributes, setSelectedAttributes] = useState<{ [key: string]: string }>({});
-  const { addToCartWithToast, state } = useCart();
+  const { addToCartWithToast } = useCart();
   const { toast } = useToast();
 
   // All hooks must be called before any conditional returns
   useEffect(() => {
-    if (status === 'loading') return; // Still loading
-    if (!session) {
+    if (status === 'unauthenticated') {
       window.location.href = '/register';
-      return;
     }
-  }, [session, status]);
+  }, [status]);
 
   useEffect(() => {
-    const fetchProduct = async () => {
+    if (!id) return;
+
+    const controller = new AbortController();
+
+    // A different product: nothing selected for the previous one applies.
+    setLoading(true);
+    setSelectedVariant(null);
+    setSelectedAttributes({});
+    setSelectedImageIndex(0);
+    setImageErrors(new Set());
+
+    (async () => {
       try {
-        setLoading(true);
-        const response = await fetch(`/api/products/${id}`);
+        const response = await fetch(`/api/products/${encodeURIComponent(id)}`, { signal: controller.signal });
+        if (controller.signal.aborted) return;
+
+        // Not signed in: the effect above sends the visitor to the sign-in page.
+        if (response.status === 401) return;
+
         const result = await response.json();
-        
-        if (result.success) {
+        if (controller.signal.aborted) return;
+
+        if (response.ok && result.success && result.data) {
           setProduct(result.data);
-          setImageErrors(new Set()); // Reset image errors for new product
         } else {
-          console.error('Failed to load product:', result.error);
           router.push('/');
         }
-      } catch (error) {
-        console.error('Error fetching product:', error);
+      } catch {
+        if (controller.signal.aborted) return;
+        console.error('Error fetching product');
         router.push('/');
       } finally {
-        setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       }
-    };
+    })();
 
-    if (id) {
-      fetchProduct();
-    }
+    return () => controller.abort();
   }, [id, router]);
+
+  // Sanitised in the browser only (DOMPurify needs a DOM); nothing is rendered on the server.
+  const rawDescription = product?.description;
+  const sanitizedDescription = useMemo(() => {
+    if (typeof window === 'undefined' || typeof rawDescription !== 'string' || !rawDescription) return '';
+    return DOMPurify.sanitize(rawDescription, DESCRIPTION_SANITIZE_OPTIONS);
+  }, [rawDescription]);
 
   // Helper functions
   const handleImageError = (imageIndex: number) => {
@@ -127,6 +156,8 @@ export default function ProductDetails() {
 
   const handleAddToCart = () => {
     if (!product) return;
+    // A variable product can only be added once one of its variants is selected.
+    if (product.productType === 'variable' && !selectedVariant) return;
 
     // Use variant price if available, otherwise use base product price
     const effectivePrice = selectedVariant?.price || product.price;
@@ -149,7 +180,7 @@ export default function ProductDetails() {
       // Add variant information if available
       ...(selectedVariant && {
         variantId: selectedVariant.variantId,
-        variantSku: selectedVariant.sku,
+        variantSku: selectedVariant.sku ?? undefined,
         selectedAttributes: selectedAttributes,
       }),
     };
@@ -182,8 +213,8 @@ export default function ProductDetails() {
           text: text,
           url: url,
         });
-      } catch (err) {
-        console.log('Error sharing:', err);
+      } catch {
+        // The visitor dismissed the share sheet.
       }
     } else {
       await navigator.clipboard.writeText(url);
@@ -244,6 +275,11 @@ export default function ProductDetails() {
     );
   }
 
+  const isVariableProduct = product.productType === 'variable';
+  const needsVariantSelection = isVariableProduct && !selectedVariant;
+  const addToCartDisabled =
+    needsVariantSelection || (selectedVariant ? selectedVariant.outOfStock : !product.inStock);
+
   const currentImage = product.images[selectedImageIndex] || product.image;
   const currentImageHasError = imageErrors.has(selectedImageIndex);
   const shouldShowPlaceholder = !currentImage || currentImageHasError;
@@ -260,12 +296,17 @@ export default function ProductDetails() {
               <Package className="w-16 h-16 text-muted-foreground/50" />
             </div>
           ) : (
-            <img
-              src={currentImage}
-              alt={product.name}
-              className="rounded-lg"
-              onError={() => handleImageError(selectedImageIndex)}
-            />
+            // The box is reserved before the image arrives, so the page does not jump.
+            <div className="w-full max-w-2xl aspect-square overflow-hidden rounded-lg bg-muted/30">
+              <img
+                src={currentImage}
+                alt={product.name}
+                loading="eager"
+                decoding="async"
+                className="w-full h-full object-contain"
+                onError={() => handleImageError(selectedImageIndex)}
+              />
+            </div>
           )}
           <Button
             size="icon"
@@ -299,6 +340,10 @@ export default function ProductDetails() {
                       <img
                         src={image}
                         alt={`${product.name} ${index + 1}`}
+                        loading="lazy"
+                        decoding="async"
+                        width={64}
+                        height={64}
                         className="w-full h-full object-cover"
                         onError={() => handleImageError(index)}
                       />
@@ -336,7 +381,7 @@ export default function ProductDetails() {
               </div>
               <div 
                 className="text-muted-foreground mb-4"
-                dangerouslySetInnerHTML={{ __html: product.description }}
+                dangerouslySetInnerHTML={{ __html: sanitizedDescription }}
               />
             </div>
             <div className="text-right">
@@ -498,11 +543,14 @@ export default function ProductDetails() {
             </CardContent>
           </Card>*/}
 
-          {/* Variation Selector */}
-          <VariationSelectorV2 
-            productId={id}
-            onVariantChange={handleVariantChange}
-          />
+          {/* Variation Selector (only variable products have variants to load) */}
+          {isVariableProduct && (
+            <VariationSelectorV2
+              key={product.id}
+              productId={product.id}
+              onVariantChange={handleVariantChange}
+            />
+          )}
 
           {/* Add to Cart */}
           <Card>
@@ -541,13 +589,13 @@ export default function ProductDetails() {
               <Button
                 className="w-full gap-2"
                 onClick={handleAddToCart}
-                disabled={selectedVariant ? 
-                  selectedVariant.outOfStock : 
-                  !product.inStock
-                }
+                disabled={addToCartDisabled}
               >
                 <ShoppingCart className="h-4 w-4" />
                 {(() => {
+                  if (needsVariantSelection) {
+                    return product.inStock ? 'Select Options' : 'Out of Stock';
+                  }
                   if (selectedVariant) {
                     return selectedVariant.outOfStock 
                       ? 'Out of Stock' 

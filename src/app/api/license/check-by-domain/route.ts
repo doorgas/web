@@ -1,81 +1,54 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { readJsonObject } from '@/lib/api-utils';
+import { rateLimitByIp, tooManyRequests } from '@/lib/rate-limit';
+import {
+  LICENSE_MESSAGES,
+  LICENSE_SERVER_NOT_CONFIGURED,
+  asHostname,
+  lookupDomainLicense,
+} from '@/lib/license-server';
 
-// Helper function to extract domain from URL
-function extractDomain(url: string): string {
-  try {
-    const parsedUrl = new URL(url.startsWith('http') ? url : `https://${url}`);
-    return parsedUrl.hostname.toLowerCase();
-  } catch {
-    return url.toLowerCase();
-  }
-}
-
+/**
+ * Public: licence status of a storefront domain. Used by the client licence
+ * guards and by /license-setup.
+ *
+ * Status codes matter to the callers: 200 / 404 are definite answers, while
+ * 429 and 5xx mean "could not find out" and must never lock a store out.
+ */
 export async function POST(request: NextRequest) {
+  const limit = rateLimitByIp(request, 'license-check', 120, 60_000);
+  if (!limit.ok) return tooManyRequests(limit.retryAfterSeconds);
+
+  const body = await readJsonObject(request);
+  const domain = asHostname(body.domain);
+  if (!domain) {
+    return NextResponse.json({ valid: false, error: 'A valid domain is required' }, { status: 400 });
+  }
+
   try {
-    const body = await request.json();
-    const { domain } = body;
-    
-    console.log('Checking license by domain via admin API:', domain);
+    const result = await lookupDomainLicense(domain);
 
-    if (!domain) {
-      return NextResponse.json({
-        valid: false,
-        error: 'Domain is required'
-      }, { status: 400 });
-    }
-
-    const requestDomain = extractDomain(domain);
-    
-    try {
-      // Call admin panel API to check license by domain
-      const adminPanelUrl = process.env.ADMIN_PANEL_URL || 'https://flower-delivery-final-admin.vercel.app';
-      const url = `${adminPanelUrl}/api/saas/check-by-domain`;
-      
-      console.log('Calling admin panel API:', url);
-      
-      const response = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          domain: requestDomain
-        }),
-      });
-
-      if (!response.ok) {
-        console.log('Admin panel API failed with status:', response.status);
+    switch (result.outcome) {
+      case 'not_configured':
+        return NextResponse.json({ valid: false, error: LICENSE_SERVER_NOT_CONFIGURED }, { status: 503 });
+      case 'unreachable':
+        return NextResponse.json({ valid: false, error: LICENSE_MESSAGES.unreachable }, { status: 503 });
+      case 'not_found':
+        return NextResponse.json({ valid: false, error: LICENSE_MESSAGES.notFound }, { status: 404 });
+      default:
         return NextResponse.json({
-          valid: false,
-          error: 'No license found for this domain'
-        }, { status: 404 });
-      }
-
-      const adminResult = await response.json();
-      
-      // Forward the admin panel response
-      return NextResponse.json({
-        valid: adminResult.valid,
-        globallyVerified: adminResult.globallyVerified,
-        licenseKey: adminResult.licenseKey,
-        client: adminResult.client,
-        error: adminResult.error
-      });
-
-    } catch (apiError) {
-      console.error('Admin panel API error:', apiError);
-      return NextResponse.json({
-        valid: false,
-        error: 'Unable to verify license - admin panel connection failed'
-      }, { status: 500 });
+          valid: result.valid,
+          globallyVerified: result.globallyVerified,
+          // Present only while the licence still has to be activated (pre-fills the set-up form).
+          ...(result.licenseKey ? { licenseKey: result.licenseKey } : {}),
+          ...(result.error ? { error: result.error } : {}),
+        });
     }
-
   } catch (error) {
-    console.error('Domain license check error:', error);
-    
-    return NextResponse.json({
-      valid: false,
-      error: 'Internal server error during license verification'
-    }, { status: 500 });
+    console.error('[license/check-by-domain]', error);
+    return NextResponse.json(
+      { valid: false, error: 'Internal server error during license verification' },
+      { status: 500 }
+    );
   }
 }

@@ -49,16 +49,16 @@ The license system now uses API calls to the admin panel instead of direct datab
 
 ### Login-Register Project (Vercel)
 ```
-ADMIN_PANEL_URL=https://flower-delivery-final-admin.vercel.app
+ADMIN_PANEL_URL=https://your-admin-panel.example.com
 ```
 
 ### Admin Panel Project (Already Set)
 ```
-# Database credentials (already configured)
-DB_HOST=82.197.82.184
-DB_USER=u564818703_fldeup
-DB_PASS=AlAQOh3Ys
-DB_NAME=u564818703_fldeup
+# Database credentials (set in the hosting dashboard only; never commit real values)
+DB_HOST=your-database-host
+DB_USER=your-database-user
+DB_PASS=your-database-password
+DB_NAME=your-database-name
 ```
 
 ## Testing Steps
@@ -71,12 +71,12 @@ DB_NAME=u564818703_fldeup
 - Deploy the updated code
 
 ### 3. Test Domain Check
-Visit: `https://doorgas.co/debug/license-debug`
+Visit: `https://your-store-domain.example/debug/license-debug`
 - Should show admin panel connection successful
 - Should find license if it exists
 
 ### 4. Test License Setup
-Visit: `https://doorgas.co/license-setup`
+Visit: `https://your-store-domain.example/license-setup`
 - Should auto-redirect if already verified
 - Should allow activation if not verified
 
@@ -114,5 +114,5 @@ Visit: `https://doorgas.co/license-setup`
 ```sql
 UPDATE saas_clients 
 SET license_verified = 'yes' 
-WHERE website_domain = 'doorgas.co';
+WHERE website_domain = 'your-store-domain.example';
 ```
