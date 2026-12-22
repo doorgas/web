@@ -1,97 +1,54 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { asString, readJsonObject } from '@/lib/api-utils';
+import { rateLimitByIp, tooManyRequests } from '@/lib/rate-limit';
+import {
+  LICENSE_MESSAGES,
+  asHostname,
+  invalidateDomainLicense,
+  licenseServerNotConfigured,
+  verifyLicenseKey,
+} from '@/lib/license-server';
 
-// Helper function to extract domain from URL
-function extractDomain(url: string): string {
-  try {
-    const parsedUrl = new URL(url.startsWith('http') ? url : `https://${url}`);
-    return parsedUrl.hostname.toLowerCase();
-  } catch {
-    return url.toLowerCase();
-  }
-}
+const INVALID_LICENSE = 'The license key could not be verified for this domain';
 
+/**
+ * Public: activate ("globally verify") a licence key for a domain. Used by
+ * /license-setup before anybody can sign in, so it is throttled per client.
+ */
 export async function POST(request: NextRequest) {
+  const limit = rateLimitByIp(request, 'license-setup', 10, 10 * 60_000);
+  if (!limit.ok) return tooManyRequests(limit.retryAfterSeconds);
+
+  const body = await readJsonObject(request);
+  const licenseKey = asString(body.licenseKey, 200);
+  const domain = asHostname(body.domain);
+
+  if (!licenseKey || !domain) {
+    return NextResponse.json(
+      { success: false, error: 'License key and domain are required' },
+      { status: 400 }
+    );
+  }
+
   try {
-    const body = await request.json();
-    const { licenseKey, domain } = body;
-    
-    console.log('Global license setup via admin API:', { 
-      licenseKey: licenseKey?.substring(0, 10) + '...', 
-      domain 
-    });
+    const result = await verifyLicenseKey(licenseKey, domain, { activate: true });
 
-    if (!licenseKey || !domain) {
-      return NextResponse.json({
-        success: false,
-        error: 'License key and domain are required'
-      }, { status: 400 });
+    switch (result.outcome) {
+      case 'not_configured':
+        return licenseServerNotConfigured();
+      case 'unreachable':
+        return NextResponse.json({ success: false, error: LICENSE_MESSAGES.unreachable }, { status: 502 });
+      case 'invalid':
+        return NextResponse.json({ success: false, error: INVALID_LICENSE }, { status: 400 });
+      default:
+        invalidateDomainLicense(domain);
+        return NextResponse.json({ success: true, message: 'License activated globally' });
     }
-
-    const requestDomain = extractDomain(domain);
-    
-    try {
-      // Call admin panel API to verify and mark license as globally verified
-      const adminPanelUrl = process.env.ADMIN_PANEL_URL || 'https://flower-delivery-final-admin.vercel.app';
-      const url = `${adminPanelUrl}/api/saas/verify-license`;
-      
-      console.log('Calling admin panel for license verification and global setup:', url);
-      
-      const response = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          licenseKey,
-          domain: requestDomain,
-          setGloballyVerified: true // Special flag to mark as globally verified
-        }),
-      });
-
-      if (!response.ok) {
-        let errorMessage = `License verification failed`;
-        try {
-          const errorData = await response.json();
-          errorMessage = errorData.error || errorMessage;
-        } catch {
-          // Response might not be JSON
-        }
-        
-        return NextResponse.json({
-          success: false,
-          error: errorMessage
-        }, { status: response.status });
-      }
-
-      const result = await response.json();
-      
-      if (result.valid) {
-        console.log('License globally verified via admin panel');
-        return NextResponse.json({
-          success: true,
-          message: 'License activated globally'
-        });
-      } else {
-        return NextResponse.json({
-          success: false,
-          error: result.error || 'License verification failed'
-        }, { status: 400 });
-      }
-
-    } catch (apiError) {
-      console.error('Admin panel API error during global setup:', apiError);
-      return NextResponse.json({
-        success: false,
-        error: 'Unable to setup license - admin panel connection failed'
-      }, { status: 500 });
-    }
-
   } catch (error) {
-    console.error('Global license setup error:', error);
-    
-    return NextResponse.json({
-      success: false,
-      error: 'Internal server error during license setup'
-    }, { status: 500 });
+    console.error('[license/setup-global]', error);
+    return NextResponse.json(
+      { success: false, error: 'Internal server error during license setup' },
+      { status: 500 }
+    );
   }
 }

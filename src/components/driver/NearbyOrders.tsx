@@ -1,7 +1,7 @@
 'use client'
 
-import React, { useState, useEffect } from 'react';
-import { MapPin, Clock, Phone, MessageCircle, DollarSign, Package, Navigation, CheckCircle, X, Timer } from 'lucide-react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { MapPin, Clock, Phone, Package, Navigation, CheckCircle, X, Timer } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
@@ -40,7 +40,6 @@ interface TravelTime {
 interface NearbyOrder {
   id: string;
   orderNumber: string;
-  userId: string;
   items: OrderItem[];
   total: number;
   status: string;
@@ -63,26 +62,75 @@ interface NearbyOrdersProps {
   userId: string;
 }
 
+const DEFAULT_RADIUS_MILES = 6; // approximately 10km
+const MIN_RADIUS_MILES = 1;
+const MAX_RADIUS_MILES = 50;
+const RADIUS_DEBOUNCE_MS = 400;
+
+const currencyFormatter = new Intl.NumberFormat('en-US', {
+  style: 'currency',
+  currency: 'USD'
+});
+
+const formatCurrency = (amount: number) => currencyFormatter.format(Number.isFinite(amount) ? amount : 0);
+
+const getStatusColor = (status: string) => {
+  switch (String(status).toLowerCase()) {
+    case 'pending': return 'bg-yellow-100 text-yellow-800';
+    case 'confirmed': return 'bg-blue-100 text-blue-800';
+    case 'processing': return 'bg-purple-100 text-purple-800';
+    default: return 'bg-gray-100 text-gray-800';
+  }
+};
+
+/** A whole number of miles within the allowed range, or null while the input is not usable. */
+const parseRadius = (text: string): number | null => {
+  const value = Number.parseInt(text, 10);
+  if (!Number.isFinite(value)) return null;
+  return Math.min(Math.max(value, MIN_RADIUS_MILES), MAX_RADIUS_MILES);
+};
+
 export function NearbyOrders({ userId }: NearbyOrdersProps) {
   const [orders, setOrders] = useState<NearbyOrder[]>([]);
   const [loading, setLoading] = useState(true);
-  const [searchRadius, setSearchRadius] = useState(6); // Default 6 miles (approximately 10km)
+  const [hasLoaded, setHasLoaded] = useState(false);
+  // What is typed in the radius field, and the radius that is actually searched
+  const [radiusInput, setRadiusInput] = useState(String(DEFAULT_RADIUS_MILES));
+  const [searchRadius, setSearchRadius] = useState(DEFAULT_RADIUS_MILES);
+  // The radius the server really used (it may cap the requested one)
+  const [appliedRadius, setAppliedRadius] = useState(DEFAULT_RADIUS_MILES);
   const [processingOrderId, setProcessingOrderId] = useState<string | null>(null);
   const { toast } = useToast();
+  const requestRef = useRef<AbortController | null>(null);
 
+  // Search only once the driver has stopped typing
   useEffect(() => {
-    fetchNearbyOrders();
-  }, [userId, searchRadius]);
+    const timer = setTimeout(() => {
+      const radius = parseRadius(radiusInput);
+      if (radius !== null) setSearchRadius(radius);
+    }, RADIUS_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [radiusInput]);
 
-  const fetchNearbyOrders = async () => {
+  const fetchNearbyOrders = useCallback(async () => {
+    // Only the latest request counts: cancel the one still in flight
+    requestRef.current?.abort();
+    const controller = new AbortController();
+    requestRef.current = controller;
+
     setLoading(true);
     try {
-      const response = await fetch(`/api/driver/nearby-orders?userId=${userId}&radius=${searchRadius}`);
+      // The server identifies the driver from the session
+      const response = await fetch(`/api/driver/nearby-orders?radius=${searchRadius}`, {
+        signal: controller.signal
+      });
       
       if (response.ok) {
         const data = await response.json();
+        if (controller.signal.aborted) return;
         if (data.success) {
-          setOrders(data.orders);
+          setOrders(Array.isArray(data.orders) ? data.orders : []);
+          setAppliedRadius(typeof data.searchRadius === 'number' ? data.searchRadius : searchRadius);
         } else {
           toast({
             title: "Info",
@@ -91,7 +139,8 @@ export function NearbyOrders({ userId }: NearbyOrdersProps) {
           });
         }
       } else {
-        const errorData = await response.json();
+        const errorData = await response.json().catch(() => ({}));
+        if (controller.signal.aborted) return;
         toast({
           title: "Error",
           description: errorData.error || 'Failed to fetch nearby orders',
@@ -99,6 +148,7 @@ export function NearbyOrders({ userId }: NearbyOrdersProps) {
         });
       }
     } catch (error) {
+      if (controller.signal.aborted) return;
       console.error('Error fetching nearby orders:', error);
       toast({
         title: "Error",
@@ -106,9 +156,21 @@ export function NearbyOrders({ userId }: NearbyOrdersProps) {
         variant: "destructive",
       });
     } finally {
-      setLoading(false);
+      if (requestRef.current === controller) {
+        requestRef.current = null;
+        setLoading(false);
+        setHasLoaded(true);
+      }
     }
-  };
+  }, [searchRadius, toast]); // `toast` is a stable module-level function
+
+  useEffect(() => {
+    fetchNearbyOrders();
+    return () => {
+      requestRef.current?.abort();
+      requestRef.current = null;
+    };
+  }, [userId, fetchNearbyOrders]);
 
   const handleOrderAction = async (orderId: string, action: 'accept' | 'reject') => {
     setProcessingOrderId(orderId);
@@ -117,7 +179,6 @@ export function NearbyOrders({ userId }: NearbyOrdersProps) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          userId,
           orderId,
           action
         })
@@ -134,7 +195,7 @@ export function NearbyOrders({ userId }: NearbyOrdersProps) {
         // Remove the order from the list regardless of action
         setOrders(prev => prev.filter(order => order.id !== orderId));
       } else {
-        const errorData = await response.json();
+        const errorData = await response.json().catch(() => ({}));
         toast({
           title: "Error",
           description: errorData.error || `Failed to ${action} order`,
@@ -153,23 +214,9 @@ export function NearbyOrders({ userId }: NearbyOrdersProps) {
     }
   };
 
-  const getStatusColor = (status: string) => {
-    switch (status.toLowerCase()) {
-      case 'pending': return 'bg-yellow-100 text-yellow-800';
-      case 'confirmed': return 'bg-blue-100 text-blue-800';
-      case 'processing': return 'bg-purple-100 text-purple-800';
-      default: return 'bg-gray-100 text-gray-800';
-    }
-  };
-
-  const formatCurrency = (amount: number) => {
-    return new Intl.NumberFormat('en-US', {
-      style: 'currency',
-      currency: 'USD'
-    }).format(amount);
-  };
-
-  if (loading) {
+  // Full placeholder only for the very first load; afterwards the header with
+  // the radius field stays mounted while a search is running.
+  if (loading && !hasLoaded) {
     return (
       <Card>
         <CardHeader>
@@ -202,10 +249,12 @@ export function NearbyOrders({ userId }: NearbyOrdersProps) {
               <Input
                 id="radius"
                 type="number"
-                value={searchRadius}
-                onChange={(e) => setSearchRadius(parseInt(e.target.value) || 10)}
-                min="1"
-                max="50"
+                value={radiusInput}
+                onChange={(e) => setRadiusInput(e.target.value)}
+                onBlur={() => setRadiusInput(String(parseRadius(radiusInput) ?? searchRadius))}
+                min={MIN_RADIUS_MILES}
+                max={MAX_RADIUS_MILES}
+                step="1"
                 className="w-16 h-8"
               />
               <span className="text-sm text-muted-foreground">mi</span>
@@ -214,12 +263,17 @@ export function NearbyOrders({ userId }: NearbyOrdersProps) {
         </CardTitle>
       </CardHeader>
       <CardContent className="space-y-4">
-        {orders.length === 0 ? (
+        {orders.length === 0 && loading ? (
+          <div className="text-center py-8">
+            <div className="w-8 h-8 border-2 border-primary border-t-transparent rounded-full animate-spin mx-auto mb-4"></div>
+            <p className="text-muted-foreground">Loading nearby orders...</p>
+          </div>
+        ) : orders.length === 0 ? (
           <div className="text-center py-8">
             <Package className="h-12 w-12 mx-auto mb-4 text-muted-foreground" />
             <h3 className="text-lg font-semibold mb-2">No nearby orders</h3>
             <p className="text-muted-foreground">
-              There are no orders within {searchRadius} miles of your current location.
+              There are no orders within {appliedRadius} miles of your current location.
             </p>
             <Button
               variant="outline"

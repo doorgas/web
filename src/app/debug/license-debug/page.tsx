@@ -111,21 +111,6 @@ export default function LicenseDebugPage() {
             </CardHeader>
             <CardContent>
               <div className="space-y-6">
-                {/* Environment Check */}
-                <div>
-                  <h3 className="font-semibold mb-2">Environment Variables</h3>
-                  <div className="bg-gray-100 p-3 rounded text-sm font-mono">
-                    {debugResult.environment && Object.entries(debugResult.environment).map(([key, value]) => (
-                      <div key={key} className="flex justify-between">
-                        <span>{key}:</span>
-                        <span className={value === 'NOT_SET' ? 'text-red-600' : 'text-green-600'}>
-                          {value as string}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-
                 {/* Steps */}
                 {debugResult.steps && (
                   <div>
@@ -141,71 +126,11 @@ export default function LicenseDebugPage() {
                   </div>
                 )}
 
-                {/* Client Data */}
-                {debugResult.clientData && (
-                  <div>
-                    <h3 className="font-semibold mb-2">Client Information</h3>
-                    <div className="bg-blue-50 p-3 rounded text-sm">
-                      <div><strong>ID:</strong> {debugResult.clientData.id}</div>
-                      <div><strong>Company:</strong> {debugResult.clientData.companyName}</div>
-                      <div><strong>Status:</strong> {debugResult.clientData.status}</div>
-                      <div><strong>Subscription:</strong> {debugResult.clientData.subscriptionStatus}</div>
-                      <div><strong>Domain:</strong> {debugResult.clientData.websiteDomain}</div>
-                      <div><strong>License Verified:</strong> 
-                        <Badge className="ml-2" variant={debugResult.clientData.licenseVerified === 'yes' ? 'default' : 'secondary'}>
-                          {debugResult.clientData.licenseVerified}
-                        </Badge>
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {/* Domain Check */}
-                {debugResult.domainCheck && (
-                  <div>
-                    <h3 className="font-semibold mb-2">Domain Validation</h3>
-                    <div className="bg-gray-50 p-3 rounded text-sm">
-                      <div><strong>Request Domain:</strong> {debugResult.domainCheck.requestDomain}</div>
-                      <div><strong>Client Domain:</strong> {debugResult.domainCheck.clientDomain}</div>
-                      <div><strong>Match:</strong> 
-                        <Badge className="ml-2" variant={debugResult.domainCheck.match ? 'default' : 'destructive'}>
-                          {debugResult.domainCheck.match ? 'YES' : 'NO'}
-                        </Badge>
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {/* Available Licenses (if license not found) */}
-                {debugResult.availableLicenses && (
-                  <div>
-                    <h3 className="font-semibold mb-2">Available Licenses (Sample)</h3>
-                    <div className="bg-yellow-50 p-3 rounded text-sm">
-                      {debugResult.availableLicenses.map((license: any) => (
-                        <div key={license.id}>
-                          <strong>ID:</strong> {license.id} - <strong>Key:</strong> {license.licenseKey}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
                 {/* Errors */}
-                {(debugResult.error || debugResult.dbError || debugResult.queryError) && (
+                {debugResult.error && (
                   <Alert className="border-red-200 bg-red-50">
                     <AlertDescription>
-                      <div className="space-y-2">
-                        {debugResult.error && <div><strong>Error:</strong> {debugResult.error}</div>}
-                        {debugResult.dbError && (
-                          <div>
-                            <strong>Database Error:</strong> {debugResult.dbError.message}
-                            {debugResult.dbError.code && <div><strong>Code:</strong> {debugResult.dbError.code}</div>}
-                          </div>
-                        )}
-                        {debugResult.queryError && (
-                          <div><strong>Query Error:</strong> {debugResult.queryError.message}</div>
-                        )}
-                      </div>
+                      <div><strong>Error:</strong> {debugResult.error}</div>
                     </AlertDescription>
                   </Alert>
                 )}

@@ -1,62 +1,41 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getServerSession } from 'next-auth';
-import { authOptions } from '@/lib/auth';
+import { eq } from 'drizzle-orm';
 import { db } from '@/lib/db';
 import { orders, drivers } from '@/lib/schema';
-import { eq } from 'drizzle-orm';
+import { forbidden, requireUser } from '@/lib/api-auth';
+import { asId, notFound, serverError } from '@/lib/api-utils';
 
-// GET /api/orders/[orderId] - Get specific order details
+// GET /api/orders/[orderId] - order details for its customer or its assigned driver
 export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ orderId: string }> }
 ) {
+  const auth = await requireUser();
+  if (!auth.ok) return auth.response;
+
+  const orderId = asId((await params).orderId);
+  if (!orderId) return notFound('Order not found');
+
   try {
-    const session = await getServerSession(authOptions);
-    if (!session?.user?.id) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-    }
+    const [orderData] = await db.select().from(orders).where(eq(orders.id, orderId)).limit(1);
+    if (!orderData) return notFound('Order not found');
 
-    const { orderId } = await params;
+    let hasAccess = orderData.userId === auth.user.id;
 
-    // Get the order details
-    const order = await db
-      .select()
-      .from(orders)
-      .where(eq(orders.id, orderId))
-      .limit(1);
-
-    if (!order.length) {
-      return NextResponse.json({ error: 'Order not found' }, { status: 404 });
-    }
-
-    const orderData = order[0];
-
-    // Check if user has access to this order
-    let hasAccess = false;
-    
-    if (orderData.userId === session.user.id) {
-      // User is the customer
-      hasAccess = true;
-    } else {
-      // Check if user is a driver assigned to this order
-      const driver = await db
-        .select()
+    if (!hasAccess && orderData.assignedDriverId) {
+      // orders.assignedDriverId holds drivers.id, so resolve the caller's driver row first.
+      const [driver] = await db
+        .select({ id: drivers.id })
         .from(drivers)
-        .where(eq(drivers.userId, session.user.id))
+        .where(eq(drivers.userId, auth.user.id))
         .limit(1);
-      
-      if (driver.length > 0 && driver[0].id === orderData.assignedDriverId) {
-        hasAccess = true;
-      }
+      hasAccess = Boolean(driver && driver.id === orderData.assignedDriverId);
     }
 
-    if (!hasAccess) {
-      return NextResponse.json({ error: 'Access denied' }, { status: 403 });
-    }
+    if (!hasAccess) return forbidden('Access denied');
 
     return NextResponse.json(orderData);
   } catch (error) {
-    console.error('Error fetching order:', error);
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    return serverError('orders/get', error);
   }
 }

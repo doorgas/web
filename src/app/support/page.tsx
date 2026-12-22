@@ -10,8 +10,5 @@ export default async function SupportPage() {
     redirect('/register');
   }
 
-  const userId = session.user.id as string;
-  const userType = (session.user as any)?.userType as string | undefined;
-
-  return <SupportChat userId={userId} userType={userType} />;
+  return <SupportChat userId={session.user.id} userType={session.user.userType || 'customer'} />;
 }

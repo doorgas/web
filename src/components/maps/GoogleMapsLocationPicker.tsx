@@ -48,143 +48,30 @@ export function GoogleMapsLocationPicker({
     longitude: initialLongitude || -98.5795
   });
 
-  // Default to center USA coordinates if no initial coordinates provided
-  const defaultCenter = {
+  // The parent passes a new callback (and usually a new address) on every
+  // render. Keep the latest values in refs so the map is built exactly once.
+  const onLocationSelectRef = useRef(onLocationSelect);
+  useEffect(() => {
+    onLocationSelectRef.current = onLocationSelect;
+  }, [onLocationSelect]);
+
+  // Position the map opens at; later prop changes only move the marker.
+  const initialPositionRef = useRef({
+    // Default to center USA coordinates if no initial coordinates provided
     lat: initialLatitude || 39.8283,
     lng: initialLongitude || -98.5795
-  };
+  });
 
-  const initializeMap = useCallback(async () => {
-    if (!mapRef.current) return;
-
-    try {
-      setIsLoading(true);
-      setError(null);
-
-      // Get API key from environment variables
-      const apiKey = process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY;
-      
-      if (!apiKey) {
-        throw new Error('Google Maps API key is not configured. Please add NEXT_PUBLIC_GOOGLE_MAPS_API_KEY to your environment variables.');
-      }
-
-      const loader = new Loader({
-        apiKey: apiKey,
-        version: 'weekly',
-        libraries: ['places', 'geometry']
-      });
-
-      const google = await loader.load();
-      
-      // Initialize map
-      const map = new google.maps.Map(mapRef.current, {
-        center: defaultCenter,
-        zoom: 15,
-        mapTypeControl: false,
-        streetViewControl: false,
-        fullscreenControl: false,
-        styles: [
-          {
-            featureType: 'poi',
-            elementType: 'labels',
-            stylers: [{ visibility: 'off' }]
-          }
-        ]
-      });
-
-      mapInstanceRef.current = map;
-
-      // Initialize marker
-      const marker = new google.maps.Marker({
-        position: defaultCenter,
-        map: map,
-        draggable: true,
-        title: 'Selected Location'
-      });
-
-      markerRef.current = marker;
-
-      // Initialize autocomplete for search input
-      if (searchInputRef.current) {
-        const autocomplete = new google.maps.places.Autocomplete(searchInputRef.current, {
-          types: ['address'],
-          componentRestrictions: { country: 'us' } // Restrict to USA
-        });
-
-        autocompleteRef.current = autocomplete;
-
-        // Handle place selection from autocomplete
-        autocomplete.addListener('place_changed', () => {
-          const place = autocomplete.getPlace();
-          
-          if (place.geometry && place.geometry.location) {
-            const lat = place.geometry.location.lat();
-            const lng = place.geometry.location.lng();
-            const address = place.formatted_address || '';
-
-            updateLocation(lat, lng, address);
-          }
-        });
-      }
-
-      // Handle map clicks
-      map.addListener('click', (event: google.maps.MapMouseEvent) => {
-        if (event.latLng) {
-          const lat = event.latLng.lat();
-          const lng = event.latLng.lng();
-          
-          // Reverse geocode to get address
-          const geocoder = new google.maps.Geocoder();
-          geocoder.geocode(
-            { location: { lat, lng } },
-            (results, status) => {
-              if (status === 'OK' && results && results[0]) {
-                updateLocation(lat, lng, results[0].formatted_address);
-              } else {
-                updateLocation(lat, lng, `${lat.toFixed(6)}, ${lng.toFixed(6)}`);
-              }
-            }
-          );
-        }
-      });
-
-      // Handle marker drag
-      marker.addListener('dragend', () => {
-        const position = marker.getPosition();
-        if (position) {
-          const lat = position.lat();
-          const lng = position.lng();
-          
-          // Reverse geocode to get address
-          const geocoder = new google.maps.Geocoder();
-          geocoder.geocode(
-            { location: { lat, lng } },
-            (results, status) => {
-              if (status === 'OK' && results && results[0]) {
-                updateLocation(lat, lng, results[0].formatted_address);
-              } else {
-                updateLocation(lat, lng, `${lat.toFixed(6)}, ${lng.toFixed(6)}`);
-              }
-            }
-          );
-        }
-      });
-
-      setIsLoaded(true);
-      setIsLoading(false);
-
-      // If we have initial coordinates, update the location
-      if (initialLatitude && initialLongitude) {
-        updateLocation(initialLatitude, initialLongitude, initialAddress);
-      }
-
-    } catch (err) {
-      console.error('Error initializing Google Maps:', err);
-      setError(err instanceof Error ? err.message : 'Failed to load Google Maps');
-      setIsLoading(false);
+  // Move the map and marker without telling the parent (nothing was selected).
+  const showPosition = useCallback((lat: number, lng: number) => {
+    if (mapInstanceRef.current && markerRef.current) {
+      const position = { lat, lng };
+      mapInstanceRef.current.setCenter(position);
+      markerRef.current.setPosition(position);
     }
-  }, [defaultCenter.lat, defaultCenter.lng, initialAddress]);
+  }, []);
 
+  // A location chosen by the user: update the picker and notify the parent.
   const updateLocation = useCallback((lat: number, lng: number, address: string) => {
     const locationData: LocationData = {
       latitude: lat,
@@ -194,17 +81,167 @@ export function GoogleMapsLocationPicker({
 
     setCurrentLocation(locationData);
     setSearchValue(address);
-
-    // Update map and marker
-    if (mapInstanceRef.current && markerRef.current) {
-      const position = { lat, lng };
-      mapInstanceRef.current.setCenter(position);
-      markerRef.current.setPosition(position);
-    }
+    showPosition(lat, lng);
 
     // Notify parent component
-    onLocationSelect(locationData);
-  }, [onLocationSelect]);
+    onLocationSelectRef.current(locationData);
+  }, [showPosition]);
+
+  // Build the map once. The initial position is only displayed; it is not
+  // reported back to the parent, which already has it.
+  useEffect(() => {
+    let cancelled = false;
+    const listeners: google.maps.MapsEventListener[] = [];
+
+    const reverseGeocode = (lat: number, lng: number) => {
+      const geocoder = new google.maps.Geocoder();
+      geocoder.geocode(
+        { location: { lat, lng } },
+        (results, status) => {
+          if (cancelled) return;
+          if (status === 'OK' && results && results[0]) {
+            updateLocation(lat, lng, results[0].formatted_address);
+          } else {
+            updateLocation(lat, lng, `${lat.toFixed(6)}, ${lng.toFixed(6)}`);
+          }
+        }
+      );
+    };
+
+    const initializeMap = async () => {
+      if (!mapRef.current) return;
+
+      try {
+        setIsLoading(true);
+        setError(null);
+
+        // Get API key from environment variables
+        const apiKey = process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY;
+
+        if (!apiKey) {
+          throw new Error('Google Maps API key is not configured. Please add NEXT_PUBLIC_GOOGLE_MAPS_API_KEY to your environment variables.');
+        }
+
+        const loader = new Loader({
+          apiKey: apiKey,
+          version: 'weekly',
+          libraries: ['places']
+        });
+
+        const google = await loader.load();
+        if (cancelled || !mapRef.current) return;
+
+        // Initialize map
+        const map = new google.maps.Map(mapRef.current, {
+          center: initialPositionRef.current,
+          zoom: 15,
+          mapTypeControl: false,
+          streetViewControl: false,
+          fullscreenControl: false,
+          styles: [
+            {
+              featureType: 'poi',
+              elementType: 'labels',
+              stylers: [{ visibility: 'off' }]
+            }
+          ]
+        });
+
+        mapInstanceRef.current = map;
+
+        // Initialize marker
+        const marker = new google.maps.Marker({
+          position: initialPositionRef.current,
+          map: map,
+          draggable: true,
+          title: 'Selected Location'
+        });
+
+        markerRef.current = marker;
+
+        // Initialize autocomplete for search input
+        if (searchInputRef.current) {
+          const autocomplete = new google.maps.places.Autocomplete(searchInputRef.current, {
+            types: ['address'],
+            componentRestrictions: { country: 'us' } // Restrict to USA
+          });
+
+          autocompleteRef.current = autocomplete;
+
+          // Handle place selection from autocomplete
+          listeners.push(
+            autocomplete.addListener('place_changed', () => {
+              const place = autocomplete.getPlace();
+
+              if (place.geometry && place.geometry.location) {
+                const lat = place.geometry.location.lat();
+                const lng = place.geometry.location.lng();
+                const address = place.formatted_address || '';
+
+                updateLocation(lat, lng, address);
+              }
+            })
+          );
+        }
+
+        // Handle map clicks
+        listeners.push(
+          map.addListener('click', (event: google.maps.MapMouseEvent) => {
+            if (event.latLng) {
+              reverseGeocode(event.latLng.lat(), event.latLng.lng());
+            }
+          })
+        );
+
+        // Handle marker drag
+        listeners.push(
+          marker.addListener('dragend', () => {
+            const position = marker.getPosition();
+            if (position) {
+              reverseGeocode(position.lat(), position.lng());
+            }
+          })
+        );
+
+        setIsLoaded(true);
+        setIsLoading(false);
+      } catch (err) {
+        if (cancelled) return;
+        console.error('Error initializing Google Maps:', err);
+        setError(err instanceof Error ? err.message : 'Failed to load Google Maps');
+        setIsLoading(false);
+      }
+    };
+
+    initializeMap();
+
+    return () => {
+      cancelled = true;
+      listeners.forEach((listener) => listener.remove());
+      if (typeof window !== 'undefined' && window.google?.maps?.event) {
+        if (autocompleteRef.current) window.google.maps.event.clearInstanceListeners(autocompleteRef.current);
+        if (markerRef.current) window.google.maps.event.clearInstanceListeners(markerRef.current);
+        if (mapInstanceRef.current) window.google.maps.event.clearInstanceListeners(mapInstanceRef.current);
+      }
+      markerRef.current?.setMap(null);
+      autocompleteRef.current = null;
+      markerRef.current = null;
+      mapInstanceRef.current = null;
+    };
+  }, [updateLocation]);
+
+  // Coordinates supplied later by the parent (for example a saved address that
+  // finished loading): move the marker there. Positions the user picked here
+  // come back through the same props and are already shown.
+  useEffect(() => {
+    if (!isLoaded || !initialLatitude || !initialLongitude) return;
+    const shown = markerRef.current?.getPosition();
+    if (shown && Math.abs(shown.lat() - initialLatitude) < 1e-7 && Math.abs(shown.lng() - initialLongitude) < 1e-7) {
+      return;
+    }
+    showPosition(initialLatitude, initialLongitude);
+    setCurrentLocation((previous) => ({ ...previous, latitude: initialLatitude, longitude: initialLongitude }));
+  }, [isLoaded, initialLatitude, initialLongitude, showPosition]);
 
   const getCurrentLocation = useCallback(() => {
     if (!navigator.geolocation) {
@@ -249,10 +286,6 @@ export function GoogleMapsLocationPicker({
       }
     );
   }, [updateLocation]);
-
-  useEffect(() => {
-    initializeMap();
-  }, [initializeMap]);
 
   if (error) {
     return (

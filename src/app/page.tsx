@@ -1,18 +1,16 @@
 'use client'
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { useSession } from 'next-auth/react';
 import { Header } from '@/components/layout/Header';
 import { MobileNav } from '@/components/layout/MobileNav';
 import { Footer } from '@/components/layout/Footer';
 import { ProductCard } from '@/components/products/ProductCard';
 import { NearbyOrders } from '@/components/driver/NearbyOrders';
-import { Button } from '@/components/ui/button';
 import { ThemedButton } from '@/components/ui/themed-button';
 import { Badge } from '@/components/ui/badge';
 import { Product } from '@/types';
 import { useCart } from '@/hooks/useCart';
-import { Toaster } from '@/components/ui/toaster';
 import { DynamicTitle } from '@/components/DynamicTitle';
 
 interface Category {
@@ -22,25 +20,28 @@ interface Category {
   productCount: number;
 }
 
+// Cards in the first grid row (4 columns on the widest layout) load their image eagerly.
+const EAGER_IMAGE_COUNT = 4;
+
 export default function Home() {
   const { data: session, status } = useSession();
   const [selectedCategory, setSelectedCategory] = useState('all');
   const [categories, setCategories] = useState<Category[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [loading, setLoading] = useState(true);
-  const { addToCartWithToast, state } = useCart();
+  const { addToCartWithToast } = useCart();
 
-  // Check if user is a driver (define this early to use in hooks)
+  // Effects are keyed on these primitives. The session object itself gets a new
+  // identity whenever next-auth re-validates it (e.g. on every tab re-focus).
+  const userId = session?.user?.id;
   const isDriver = session?.user?.userType === 'driver';
 
   // Redirect to register if not authenticated
   useEffect(() => {
-    if (status === 'loading') return; // Still loading
-    if (!session) {
+    if (status === 'unauthenticated') {
       window.location.href = '/register';
-      return;
     }
-  }, [session, status]);
+  }, [status]);
 
   // Reset loading state when user type changes to driver
   useEffect(() => {
@@ -51,19 +52,74 @@ export default function Home() {
     }
   }, [isDriver]);
 
-  // Fetch categories on component mount (only for non-driver users)
+  // Fetch categories once per signed-in user (only for non-driver users)
   useEffect(() => {
-    if (!isDriver && session) {
-      fetchCategories();
-    }
-  }, [isDriver, session]);
+    if (isDriver || !userId) return;
 
-  // Fetch products when category changes (only for non-driver users)
+    const controller = new AbortController();
+
+    (async () => {
+      try {
+        const response = await fetch('/api/categories', { signal: controller.signal });
+        if (!response.ok) return;
+        const result = await response.json();
+        if (!controller.signal.aborted && result.success && Array.isArray(result.data)) {
+          setCategories(result.data);
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          console.error('Error fetching categories');
+        }
+      }
+    })();
+
+    return () => controller.abort();
+  }, [isDriver, userId]);
+
+  // Fetch products when the category changes (only for non-driver users).
+  // Aborting in the cleanup makes sure a slow answer for a previous category
+  // can never overwrite the list of the current one.
   useEffect(() => {
-    if (!isDriver && session) {
-      fetchProducts();
-    }
-  }, [selectedCategory, isDriver, session]);
+    if (isDriver || !userId) return;
+
+    const controller = new AbortController();
+    setLoading(true);
+
+    (async () => {
+      try {
+        const url = selectedCategory === 'all'
+          ? '/api/products'
+          : `/api/products?category=${encodeURIComponent(selectedCategory)}`;
+
+        const response = await fetch(url, { signal: controller.signal });
+        if (!response.ok) return;
+        const result = await response.json();
+        if (!controller.signal.aborted && result.success && Array.isArray(result.data)) {
+          setProducts(result.data);
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          console.error('Error fetching products');
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          setLoading(false);
+        }
+      }
+    })();
+
+    return () => controller.abort();
+  }, [selectedCategory, isDriver, userId]);
+
+  // A stable callback, so memoised product cards do not re-render when the
+  // cart (or a toast) changes.
+  const addToCartRef = useRef(addToCartWithToast);
+  useEffect(() => {
+    addToCartRef.current = addToCartWithToast;
+  });
+  const handleAddToCart = useCallback((product: Product, quantity: number) => {
+    addToCartRef.current(product, quantity);
+  }, []);
 
   // Show loading while checking authentication
   if (status === 'loading') {
@@ -82,44 +138,9 @@ export default function Home() {
     return null;
   }
 
-  const fetchCategories = async () => {
-    try {
-      const response = await fetch('/api/categories');
-      if (response.ok) {
-        const result = await response.json();
-        if (result.success) {
-          setCategories(result.data);
-        }
-      }
-    } catch (error) {
-      console.error('Error fetching categories:', error);
-    }
-  };
-
-  const fetchProducts = async () => {
-    setLoading(true);
-    try {
-      const url = selectedCategory === 'all' 
-        ? '/api/products' 
-        : `/api/products?category=${selectedCategory}`;
-      
-      const response = await fetch(url);
-      if (response.ok) {
-        const result = await response.json();
-        if (result.success) {
-          setProducts(result.data);
-        }
-      }
-    } catch (error) {
-      console.error('Error fetching products:', error);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleAddToCart = (product: Product, quantity: number) => {
-    addToCartWithToast(product, quantity);
-  };
+  // Skeletons only stand in for an empty grid; while another category loads,
+  // the products already on screen stay visible.
+  const showSkeleton = loading && products.length === 0;
 
   return (
     <div className="min-h-screen bg-background flex flex-col">
@@ -128,9 +149,9 @@ export default function Home() {
       
       <main className="container mx-auto px-4 py-6 flex-1 mb-6">
         {/* Driver Dashboard - Show Nearby Orders at top if user is a driver */}
-        {isDriver && session?.user?.id && (
+        {isDriver && userId && (
           <div className="mb-6">
-            <NearbyOrders userId={session.user.id} />
+            <NearbyOrders userId={userId} />
           </div>
         )} 
 
@@ -160,7 +181,7 @@ export default function Home() {
         {!isDriver && (
           <>
             {/* Loading State */}
-            {loading && (
+            {showSkeleton && (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
                 {[...Array(8)].map((_, i) => (
                   <div key={i} className="bg-card rounded-lg p-4 animate-pulse">
@@ -176,13 +197,17 @@ export default function Home() {
             )}
 
             {/* Products Grid */}
-            {!loading && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
-                {products.map((product) => (
+            {!showSkeleton && (
+              <div
+                className={`grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6 transition-opacity ${loading ? 'opacity-60' : ''}`}
+                aria-busy={loading}
+              >
+                {products.map((product, index) => (
                   <ProductCard
                     key={product.id}
                     product={product}
                     onAddToCart={handleAddToCart}
+                    eager={index < EAGER_IMAGE_COUNT}
                   />
                 ))}
               </div>
@@ -199,7 +224,6 @@ export default function Home() {
 
       <Footer />
       <MobileNav />
-      <Toaster />
     </div>
   );
 }

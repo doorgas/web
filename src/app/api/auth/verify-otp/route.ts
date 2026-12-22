@@ -1,140 +1,62 @@
 // app/api/auth/verify-otp/route.ts
 import { NextResponse } from 'next/server';
-import { db } from '@/lib/db';
-import { user } from '@/lib/schema';
-import { eq } from 'drizzle-orm';
-import bcrypt from 'bcrypt';
-import { verification_tokens } from '@/lib/schema';
-import { v4 as uuidv4 } from 'uuid';
-import { sendWelcomeEmail } from '@/lib/email';
+import { readJsonObject } from '@/lib/api-utils';
+import { completeVerifiedSignIn } from '@/lib/auth-flow';
+import { normalizeIdentifier } from '@/lib/identifiers';
+import { otpFailureMessage, verifyLinkToken, verifyOtpCode } from '@/lib/otp';
+import { rateLimitByIp, tooManyRequests } from '@/lib/rate-limit';
 
-export async function GET(req: Request) {
-  // Magic link callback
-  const { searchParams } = new URL(req.url);
-  const email = searchParams.get('email')!;
-  const token = searchParams.get('token')!;
-  
-  // Look up the OTP entry
-  const tokenRow = await db.select().from(verification_tokens).where(eq(verification_tokens.identifier, email)).limit(1);
-  if (!tokenRow.length) {
-    return NextResponse.json({ error: "OTP not found" }, { status: 400 });
-  }
-  const { token: hashedOtp, expires } = tokenRow[0];
-  if (new Date() > new Date(expires)) {
-    return NextResponse.json({ error: "Verification link has expired. Please request a new one." }, { status: 400 });
-  }
-  const valid = await bcrypt.compare(token, hashedOtp);
-  if (!valid) {
-    return NextResponse.json({ error: "Invalid verification link. Please request a new one." }, { status: 400 });
-  }
-  // OTP valid: clean up and sign in user
-  await db.delete(verification_tokens).where(eq(verification_tokens.identifier, email));
-
-  // Check if user already exists
-  const [existingUser] = await db.select().from(user).where(eq(user.email, email));
-  if (existingUser) {
-    // Check user status
-    if (existingUser.status === 'pending') {
-      return NextResponse.json({ 
-        success: false, 
-        message: 'Your account is pending approval. Please wait for admin approval before logging in.',
-        requiresApproval: true 
-      }, { status: 403 });
-    } else if (existingUser.status === 'suspended') {
-      return NextResponse.json({ 
-        success: false, 
-        message: 'Your account has been suspended. Please contact support.',
-        suspended: true 
-      }, { status: 403 });
-    } else if (existingUser.status === 'approved') {
-      return NextResponse.json({ 
-        success: true, 
-        message: 'User logged in successfully.',
-        redirectUrl: '/dashboard'
-      });
-    }
-  } else {
-    // Insert new user with pending status
-    await db.insert(user).values({
-      id: uuidv4(),
-      email,
-      status: 'pending',
-    });
-
-    await sendWelcomeEmail(email,  undefined);
-
-    return NextResponse.json({ 
-      success: true, 
-      message: 'Account created successfully! Your account is pending approval. You will be able to login once an admin approves your account.',
-      requiresApproval: true
-    });
-  }
+/**
+ * Verifying a link changes state (it uses up the link and may create an
+ * account), so it is never done on a GET: mail scanners and link previews
+ * fetch links automatically and would burn it before the person clicks.
+ * The /verify-otp page asks for a confirmation and then POSTs here.
+ */
+export async function GET() {
+  return NextResponse.json(
+    { success: false, error: 'Please open the link from your email and confirm the sign-in there.' },
+    { status: 405, headers: { Allow: 'POST' } }
+  );
 }
 
+/**
+ * Verify either the token from the emailed link (`{ email, token }`) or the
+ * 6-digit code (`{ email, otp }`). On success for an approved account the
+ * response contains a single-use `loginToken` for NextAuth.
+ */
 export async function POST(req: Request) {
-  // Manual OTP verification
-  const { email, otp } = await req.json();
-  
-  if (!email || !otp) {
-    return NextResponse.json({ error: "Email and OTP are required" }, { status: 400 });
+  const limited = rateLimitByIp(req, 'otp-verify', 20, 10 * 60 * 1000);
+  if (!limited.ok) {
+    return tooManyRequests(limited.retryAfterSeconds, 'Too many attempts. Please try again later.');
   }
-  
-  // Look up the OTP entry
-  const tokenRow = await db.select().from(verification_tokens).where(eq(verification_tokens.identifier, email)).limit(1);
-  if (!tokenRow.length) {
-    return NextResponse.json({ error: "OTP not found or expired" }, { status: 400 });
-  }
-  
-  const { otp: hashedOtp, expires } = tokenRow[0];
-  if (new Date() > new Date(expires)) {
-    return NextResponse.json({ error: "OTP has expired. Please request a new one." }, { status: 400 });
-  }
-  
-  const valid = await bcrypt.compare(otp, hashedOtp);
-  if (!valid) {
-    return NextResponse.json({ error: "Invalid OTP code. Please try again." }, { status: 400 });
-  }
-  
-  // OTP valid: clean up and sign in user
-  await db.delete(verification_tokens).where(eq(verification_tokens.identifier, email));
 
-  // Check if user already exists
-  const [existingUser] = await db.select().from(user).where(eq(user.email, email));
-  if (existingUser) {
-    // Check user status
-    if (existingUser.status === 'pending') {
-      return NextResponse.json({ 
-        success: false, 
-        message: 'Your account is pending approval. Please wait for admin approval before logging in.',
-        requiresApproval: true 
-      }, { status: 403 });
-    } else if (existingUser.status === 'suspended') {
-      return NextResponse.json({ 
-        success: false, 
-        message: 'Your account has been suspended. Please contact support.',
-        suspended: true 
-      }, { status: 403 });
-    } else if (existingUser.status === 'approved') {
-      return NextResponse.json({ 
-        success: true, 
-        message: 'User logged in successfully.',
-        redirectUrl: '/dashboard'
-      });
+  const body = await readJsonObject(req);
+  const identifier = normalizeIdentifier(body.email);
+  const token = typeof body.token === 'string' ? body.token.trim() : '';
+  const otp = typeof body.otp === 'string' ? body.otp.trim() : '';
+
+  if (!identifier || (!token && !otp)) {
+    return NextResponse.json({ error: 'Email and verification code are required' }, { status: 400 });
+  }
+  if (token ? token.length > 128 : !/^\d{6}$/.test(otp)) {
+    return NextResponse.json({ error: 'Invalid verification code. Please try again.' }, { status: 400 });
+  }
+
+  try {
+    const result = token
+      ? await verifyLinkToken(identifier.value, token)
+      : await verifyOtpCode(identifier.value, otp);
+
+    if (result !== 'ok') {
+      const error = token
+        ? 'This verification link is invalid or has expired. Please request a new one.'
+        : otpFailureMessage(result);
+      return NextResponse.json({ error }, { status: 400 });
     }
-  } else {
-    // Insert new user with pending status
-    await db.insert(user).values({
-      id: uuidv4(),
-      email,
-      status: 'pending',
-    });
 
-    await sendWelcomeEmail(email, undefined);
-
-    return NextResponse.json({ 
-      success: true, 
-      message: 'Account created successfully! Your account is pending approval. You will be able to login once an admin approves your account.',
-      requiresApproval: true
-    });
+    return await completeVerifiedSignIn(identifier, { rawIdentifier: body.email });
+  } catch (error) {
+    console.error('Verification error:', error);
+    return NextResponse.json({ error: 'Something went wrong. Please try again.' }, { status: 500 });
   }
 }

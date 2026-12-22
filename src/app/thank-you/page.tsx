@@ -2,14 +2,12 @@
 
 import { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
-import { useSession } from 'next-auth/react';
 import { Check, MapPin, Star, Package } from 'lucide-react';
 import { Header } from '@/components/layout/Header';
 import { MobileNav } from '@/components/layout/MobileNav';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
-import { useCart } from '@/hooks/useCart';
 
 interface OrderData {
   orderId: string;
@@ -17,9 +15,10 @@ interface OrderData {
   originalTotal?: number;
   pointsRedeemed?: number;
   pointsDiscount?: number;
+  pointsEarned?: number;
   paymentMethod: string;
   orderNotes: string;
-  deliveryAddress: {
+  deliveryAddress?: {
     street: string;
     city: string;
     state: string;
@@ -40,10 +39,45 @@ interface OrderData {
   }[];
 }
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const isAmount = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
+
+/** Whatever is in localStorage is only shown if it has the shape this page renders. */
+function parseStoredOrder(raw: string): OrderData | null {
+  const data: unknown = JSON.parse(raw);
+  if (!isRecord(data) || !isAmount(data.total)) return null;
+
+  const items = Array.isArray(data.items)
+    ? data.items.filter(
+        (item): item is NonNullable<OrderData['items']>[number] =>
+          isRecord(item) &&
+          isRecord(item.product) &&
+          typeof item.product.name === 'string' &&
+          isAmount(item.product.price) &&
+          isAmount(item.quantity)
+      )
+    : undefined;
+
+  return {
+    orderId: typeof data.orderId === 'string' ? data.orderId : '',
+    total: data.total,
+    originalTotal: isAmount(data.originalTotal) ? data.originalTotal : undefined,
+    pointsRedeemed: isAmount(data.pointsRedeemed) ? data.pointsRedeemed : 0,
+    pointsDiscount: isAmount(data.pointsDiscount) ? data.pointsDiscount : 0,
+    pointsEarned: isAmount(data.pointsEarned) ? data.pointsEarned : undefined,
+    paymentMethod: typeof data.paymentMethod === 'string' ? data.paymentMethod : 'cod',
+    orderNotes: typeof data.orderNotes === 'string' ? data.orderNotes : '',
+    deliveryAddress: isRecord(data.deliveryAddress)
+      ? (data.deliveryAddress as OrderData['deliveryAddress'])
+      : undefined,
+    items,
+  };
+}
+
 export default function ThankYouPage() {
   const router = useRouter();
-  const { data: session } = useSession();
-  const { clearCart } = useCart();
   const [orderData, setOrderData] = useState<OrderData | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [loyaltySettings, setLoyaltySettings] = useState({
@@ -52,32 +86,28 @@ export default function ThankYouPage() {
     earningRate: 1
   });
   const [loadingSettings, setLoadingSettings] = useState(true);
-  const [userPoints, setUserPoints] = useState({
-    availablePoints: 0,
-    totalPointsEarned: 0,
-    totalPointsRedeemed: 0
-  });
-  const [loadingPoints, setLoadingPoints] = useState(true);
-  
+
   useEffect(() => {
     // Get order data from localStorage or URL params
-    const savedOrderData = localStorage.getItem('lastOrder');
-    if (savedOrderData) {
-      try {
-        const data = JSON.parse(savedOrderData);
-        setOrderData(data);
+    try {
+      const savedOrderData = localStorage.getItem('lastOrder');
+      if (savedOrderData) {
+        const data = parseStoredOrder(savedOrderData);
+        if (data) {
+          setOrderData(data);
+        }
         // Clear the saved order data after loading
         localStorage.removeItem('lastOrder');
-      } catch (error) {
-        console.error('Error loading order data:', error);
       }
+    } catch (error) {
+      console.error('Error loading order data:', error);
     }
     
     // Set loading to false after attempting to load data
     setIsLoading(false);
-    
-    // Clear the cart after successful order
-    clearCart();
+
+    // The cart is emptied by the checkout page when the order is placed, not
+    // here: opening this page from history or a bookmark must not empty a cart.
   }, []); // Empty dependency array - only run once on mount
 
   // Fetch loyalty settings
@@ -101,36 +131,6 @@ export default function ThankYouPage() {
     fetchLoyaltySettings();
   }, []);
 
-  // Fetch user's current points balance
-  useEffect(() => {
-    const fetchUserPoints = async () => {
-      if (!session?.user?.id) {
-        setLoadingPoints(false);
-        return;
-      }
-
-      try {
-        const response = await fetch(`/api/loyalty/points?userId=${session.user.id}`);
-        if (response.ok) {
-          const data = await response.json();
-          if (data.success && data.points) {
-            setUserPoints({
-              availablePoints: data.points.availablePoints || 0,
-              totalPointsEarned: data.points.totalPointsEarned || 0,
-              totalPointsRedeemed: data.points.totalPointsRedeemed || 0
-            });
-          }
-        }
-      } catch (error) {
-        console.error('Error fetching user points:', error);
-      } finally {
-        setLoadingPoints(false);
-      }
-    };
-
-    fetchUserPoints();
-  }, [session?.user?.id]);
-
   // Redirect to home if no order data after 2 seconds
   useEffect(() => {
     if (!orderData) {
@@ -143,7 +143,12 @@ export default function ThankYouPage() {
 
   // Calculate loyalty points earned based on order subtotal
   const baseAmount = orderData ? (orderData.originalTotal || orderData.total) : 0;
-  const loyaltyPointsEarned = loyaltySettings.enabled ? Math.floor(baseAmount * loyaltySettings.earningRate) : 0;
+  // Prefer the number of points the server actually booked for this order.
+  const loyaltyPointsEarned = !loyaltySettings.enabled
+    ? 0
+    : typeof orderData?.pointsEarned === 'number'
+      ? orderData.pointsEarned
+      : Math.floor(baseAmount * loyaltySettings.earningRate);
   const pointsRedeemed = orderData?.pointsRedeemed || 0;
   const pointsDiscount = orderData?.pointsDiscount || 0;
   
@@ -181,7 +186,7 @@ export default function ThankYouPage() {
             </div>
             <div>
               <h2 className="text-2xl font-bold">No Order Found</h2>
-              <p className="text-muted-foreground">We couldn't find your order details.</p>
+              <p className="text-muted-foreground">We couldn&apos;t find your order details.</p>
             </div>
             <Button onClick={() => router.push('/orders')} className="mt-4">
               View Your Orders
@@ -215,7 +220,7 @@ export default function ThankYouPage() {
         </Card>
 
         {/* Loyalty Points */}
-        {!loadingSettings && !loadingPoints && loyaltySettings.enabled && userPoints && (loyaltyPointsEarned > 0 || pointsRedeemed > 0) && (
+        {!loadingSettings && loyaltySettings.enabled && (loyaltyPointsEarned > 0 || pointsRedeemed > 0) && (
           <Card>
             <CardHeader>
               <CardTitle className="flex items-center gap-2">
@@ -229,7 +234,6 @@ export default function ThankYouPage() {
                   {loyaltyPointsEarned > 0 && (
                     <>
                       <p className="font-semibold text-lg">+{loyaltyPointsEarned} Points Earned!</p>
-                      {/* <p className="text-sm text-muted-foreground">Total Balance: {userPoints?.availablePoints || 0} points</p> */}
                       <p className="text-sm text-muted-foreground">Points can be redeemed after order completion</p>
                     
                     </>
@@ -266,6 +270,8 @@ export default function ThankYouPage() {
                   <img
                     src={item.product.image}
                     alt={item.product.name}
+                    loading="lazy"
+                    decoding="async"
                     className="w-12 h-12 object-cover rounded"
                   />
                   <div className="flex-1 min-w-0">
@@ -306,7 +312,7 @@ export default function ThankYouPage() {
               <CardTitle>Order Details</CardTitle>
             </CardHeader>
             <CardContent className="space-y-4">
-              {orderData.originalTotal && orderData.originalTotal !== orderData.total && (
+              {orderData.originalTotal !== undefined && Math.round(orderData.originalTotal * 100) !== Math.round(orderData.total * 100) && (
                 <div className="flex justify-between">
                   <span>Subtotal:</span>
                   <span>${orderData.originalTotal.toFixed(2)}</span>
@@ -375,11 +381,11 @@ export default function ThankYouPage() {
         <Card>
           <CardContent className="pt-6">
             <div className="text-center space-y-2">
-              <h3 className="font-semibold">What's Next?</h3>
+              <h3 className="font-semibold">What&apos;s Next?</h3>
               <div className="text-sm text-muted-foreground space-y-1">
                 <p>• Your order is being prepared</p>
                 <p>• A delivery driver will be assigned shortly</p>
-                <p>• You'll receive updates via notifications</p>
+                <p>• You&apos;ll receive updates via notifications</p>
                 <p>• Track your order in the Orders section</p>
               </div>
             </div>

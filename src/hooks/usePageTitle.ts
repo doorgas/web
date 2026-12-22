@@ -5,12 +5,10 @@ import { useTheme } from '@/components/providers/ThemeProvider';
 
 export function usePageTitle(pageTitle: string) {
   const { storeSettings, isLoading } = useTheme();
+  const storeName = storeSettings.store_name;
 
   useEffect(() => {
-    if (!isLoading) {
-      const storeName = storeSettings.store_name;
-      const title = storeName ? `${pageTitle} - ${storeName}` : pageTitle;
-      document.title = title;
-    }
-  }, [pageTitle, storeSettings.store_name, isLoading]);
+    if (isLoading) return;
+    document.title = storeName ? `${pageTitle} - ${storeName}` : pageTitle;
+  }, [pageTitle, storeName, isLoading]);
 }

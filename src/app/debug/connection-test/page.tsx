@@ -55,103 +55,6 @@ export default function ConnectionTestPage() {
       });
     }
 
-    // Test 2: Direct admin panel connection
-    try {
-      const adminUrl = 'https://flower-delivery-final-admin.vercel.app';
-      const startTime = Date.now();
-      
-      const response = await fetch(adminUrl, {
-        method: 'GET',
-        mode: 'no-cors' // This will succeed if the server is reachable
-      });
-      
-      const endTime = Date.now();
-      
-      results.push({
-        test: 'DIRECT_CONNECTION',
-        status: 'PASS',
-        message: `Connected to admin panel in ${endTime - startTime}ms`,
-        details: {
-          url: adminUrl,
-          responseTime: endTime - startTime
-        }
-      });
-    } catch (error) {
-      results.push({
-        test: 'DIRECT_CONNECTION',
-        status: 'FAIL',
-        error: error instanceof Error ? error.message : 'Direct connection failed'
-      });
-    }
-
-    // Test 3: CORS API test
-    try {
-      const apiUrl = 'https://flower-delivery-final-admin.vercel.app/api/saas/verify-license';
-      const startTime = Date.now();
-      
-      const response = await fetch(apiUrl, {
-        method: 'POST',
-        mode: 'cors',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          licenseKey: 'TEST-CLIENT-CONNECTIVITY',
-          domain: window.location.hostname
-        })
-      });
-      
-      const endTime = Date.now();
-      const responseText = await response.text();
-      
-      results.push({
-        test: 'CORS_API_TEST',
-        status: response.status < 500 ? 'PASS' : 'PARTIAL',
-        message: `API responded with ${response.status} in ${endTime - startTime}ms`,
-        details: {
-          statusCode: response.status,
-          responseTime: endTime - startTime,
-          corsHeaders: {
-            'access-control-allow-origin': response.headers.get('access-control-allow-origin'),
-            'access-control-allow-methods': response.headers.get('access-control-allow-methods')
-          },
-          hasResponse: responseText.length > 0
-        }
-      });
-    } catch (error) {
-      results.push({
-        test: 'CORS_API_TEST',
-        status: 'FAIL',
-        error: error instanceof Error ? error.message : 'CORS API test failed'
-      });
-    }
-
-    // Test 4: Alternative endpoints
-    const alternativeUrls = [
-      'https://flower-delivery-final-admin.vercel.app/api/health',
-      'https://flower-delivery-final-admin.vercel.app/api/status'
-    ];
-
-    for (const url of alternativeUrls) {
-      try {
-        const response = await fetch(url, { method: 'GET', mode: 'cors' });
-        results.push({
-          test: `ALTERNATIVE_ENDPOINT_${url.split('/').pop()?.toUpperCase()}`,
-          status: response.ok ? 'PASS' : 'PARTIAL',
-          details: {
-            url,
-            statusCode: response.status
-          }
-        });
-      } catch (error) {
-        results.push({
-          test: `ALTERNATIVE_ENDPOINT_${url.split('/').pop()?.toUpperCase()}`,
-          status: 'FAIL',
-          error: error instanceof Error ? error.message : 'Alternative endpoint failed'
-        });
-      }
-    }
-
     setClientResults(results);
   };
 
@@ -250,7 +153,7 @@ export default function ConnectionTestPage() {
                       <div>
                         <span className="font-medium">Admin URL:</span>
                         <br />
-                        <span className="text-xs break-all">{serverResults.adminPanelUrl}</span>
+                        <span className="text-xs break-all">{serverResults.adminPanelConfigured ? 'Configured' : 'Not configured'}</span>
                       </div>
                       <div>
                         <span className="font-medium">Overall:</span>
@@ -295,7 +198,7 @@ export default function ConnectionTestPage() {
                 <span className="ml-2">Running server tests...</span>
               </div>
             ) : (
-              <p className="text-gray-500">Click "Run Full Diagnostic" to start testing</p>
+              <p className="text-gray-500">Click &quot;Run Full Diagnostic&quot; to start testing</p>
             )}
           </CardContent>
         </Card>
@@ -343,7 +246,7 @@ export default function ConnectionTestPage() {
                 <span className="ml-2">Running client tests...</span>
               </div>
             ) : (
-              <p className="text-gray-500">Click "Run Full Diagnostic" to start testing</p>
+              <p className="text-gray-500">Click &quot;Run Full Diagnostic&quot; to start testing</p>
             )}
           </CardContent>
         </Card>

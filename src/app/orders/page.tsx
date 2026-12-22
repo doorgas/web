@@ -6,7 +6,7 @@ import { OrdersClient } from '@/components/orders/OrdersClient';
 export default async function Orders() {
   const session = await getServerSession(authOptions);
 
-  if (!session) {
+  if (!session?.user?.id) {
     redirect('/register');
   }
 

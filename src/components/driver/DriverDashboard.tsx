@@ -1,8 +1,9 @@
 'use client'
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import dynamic from 'next/dynamic';
 import { useRouter } from 'next/navigation';
-import { MapPin, Phone, MessageCircle, Clock, CheckCircle, Navigation, Car, Truck, Settings } from 'lucide-react';
+import { MapPin, MessageCircle, CheckCircle, Navigation, Car, Settings } from 'lucide-react';
 import { Header } from '@/components/layout/Header';
 import { MobileNav } from '@/components/layout/MobileNav';
 import { Button } from '@/components/ui/button';
@@ -10,11 +11,38 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Switch } from '@/components/ui/switch';
 import { Label } from '@/components/ui/label';
-import { Input } from '@/components/ui/input';
 
 import { Separator } from '@/components/ui/separator';
-import { GoogleMapsLocationPicker } from '@/components/maps/GoogleMapsLocationPicker';
 import { LogoutButton } from '@/components/auth/LogoutButton';
+
+// The map picker (and the Google Maps loader it pulls in) is only needed once
+// the driver opens "Update Location", so it is loaded on demand.
+const GoogleMapsLocationPicker = dynamic(
+  () => import('@/components/maps/GoogleMapsLocationPicker').then((mod) => mod.GoogleMapsLocationPicker),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="flex items-center justify-center text-sm text-muted-foreground" style={{ height: '300px' }}>
+        Loading map...
+      </div>
+    ),
+  }
+);
+
+interface SelectedLocation {
+  address: string;
+  latitude: number;
+  longitude: number;
+}
+
+/** Positions closer than this (about 1 m) count as the same place. */
+const COORDINATE_TOLERANCE = 0.00001;
+
+const isSameLocation = (a: SelectedLocation | null, b: SelectedLocation) =>
+  a !== null &&
+  Math.abs(a.latitude - b.latitude) < COORDINATE_TOLERANCE &&
+  Math.abs(a.longitude - b.longitude) < COORDINATE_TOLERANCE &&
+  a.address === b.address;
 
 
 
@@ -33,7 +61,7 @@ interface DriverInfo {
 }
 
 interface DriverDashboardProps {
-  session: any;
+  session: { user?: { id?: string | null; name?: string | null; email?: string | null } | null } | null;
 }
 
 export function DriverDashboard({ session }: DriverDashboardProps) {
@@ -43,27 +71,47 @@ export function DriverDashboard({ session }: DriverDashboardProps) {
   const [updatingStatus, setUpdatingStatus] = useState(false);
   const [showLocationPicker, setShowLocationPicker] = useState(false);
 
+  const userId = session?.user?.id;
+
+  // Location last stored on the server, a save in progress and the selection
+  // waiting behind it: the picker reports its initial position and repeats
+  // selections, and those must not turn into extra requests.
+  const savedLocationRef = useRef<SelectedLocation | null>(null);
+  const savingLocationRef = useRef(false);
+  const queuedLocationRef = useRef<SelectedLocation | null>(null);
+
   useEffect(() => {
-    fetchDriverInfo();
-  }, [session?.user?.id]);
+    const controller = new AbortController();
 
-  const fetchDriverInfo = async () => {
-    try {
-      const response = await fetch(`/api/driver/info?userId=${session?.user?.id}`);
-      if (response.ok) {
-        const data = await response.json();
-        if (data.success) {
-          setDriverInfo(data.driver);
+    // The server identifies the driver from the session
+    const fetchDriverInfo = async () => {
+      try {
+        const response = await fetch('/api/driver/info', { signal: controller.signal });
+        if (response.ok) {
+          const data = await response.json();
+          if (data.success && data.driver) {
+            const driver: DriverInfo = data.driver;
+            setDriverInfo(driver);
+            if (typeof driver.currentLatitude === 'number' && typeof driver.currentLongitude === 'number') {
+              savedLocationRef.current = {
+                latitude: driver.currentLatitude,
+                longitude: driver.currentLongitude,
+                address: driver.currentAddress || '',
+              };
+            }
+          }
         }
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        console.error('Error fetching driver info:', error);
+      } finally {
+        if (!controller.signal.aborted) setLoading(false);
       }
-    } catch (error) {
-      console.error('Error fetching driver info:', error);
-    } finally {
-      setLoading(false);
-    }
-  };
+    };
 
-
+    fetchDriverInfo();
+    return () => controller.abort();
+  }, [userId]);
 
   const updateDriverStatus = async (newStatus: 'available' | 'busy' | 'offline') => {
     if (!driverInfo) return;
@@ -73,14 +121,11 @@ export function DriverDashboard({ session }: DriverDashboardProps) {
       const response = await fetch('/api/driver/status', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ 
-          userId: session?.user?.id, 
-          status: newStatus 
-        })
+        body: JSON.stringify({ status: newStatus })
       });
 
       if (response.ok) {
-        setDriverInfo({ ...driverInfo, status: newStatus });
+        setDriverInfo(prev => prev ? { ...prev, status: newStatus } : prev);
       }
     } catch (error) {
       console.error('Error updating driver status:', error);
@@ -89,35 +134,59 @@ export function DriverDashboard({ session }: DriverDashboardProps) {
     }
   };
 
+  const updateLocation = useCallback(async (selected: SelectedLocation) => {
+    if (!Number.isFinite(selected.latitude) || !Number.isFinite(selected.longitude)) return;
 
-
-  const updateLocation = async (location: { address: string; latitude: number; longitude: number }) => {
-    try {
-      const response = await fetch('/api/driver/location', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          userId: session?.user?.id,
-          latitude: location.latitude,
-          longitude: location.longitude,
-          address: location.address
-        })
-      });
-
-      if (response.ok) {
-        setDriverInfo(prev => prev ? {
-          ...prev,
-          currentLatitude: location.latitude,
-          currentLongitude: location.longitude,
-          currentAddress: location.address
-        } : null);
-        // Don't hide the picker immediately - let user see the updated location
-        // setShowLocationPicker(false);
-      }
-    } catch (error) {
-      console.error('Error updating location:', error);
+    // Nothing changed since the last save (e.g. the picker echoing its initial position)
+    if (isSameLocation(savedLocationRef.current, selected)) {
+      queuedLocationRef.current = null;
+      return;
     }
-  };
+
+    // One request at a time: remember only the latest selection and send it afterwards
+    if (savingLocationRef.current) {
+      queuedLocationRef.current = selected;
+      return;
+    }
+
+    savingLocationRef.current = true;
+    let next: SelectedLocation | null = selected;
+
+    try {
+      while (next) {
+        const location: SelectedLocation = next;
+        try {
+          const response = await fetch('/api/driver/location', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              latitude: location.latitude,
+              longitude: location.longitude,
+              address: location.address
+            })
+          });
+
+          if (response.ok) {
+            savedLocationRef.current = location;
+            setDriverInfo(prev => prev ? {
+              ...prev,
+              currentLatitude: location.latitude,
+              currentLongitude: location.longitude,
+              currentAddress: location.address
+            } : null);
+          }
+        } catch (error) {
+          console.error('Error updating location:', error);
+        }
+
+        const queued: SelectedLocation | null = queuedLocationRef.current;
+        queuedLocationRef.current = null;
+        next = queued && !isSameLocation(savedLocationRef.current, queued) ? queued : null;
+      }
+    } finally {
+      savingLocationRef.current = false;
+    }
+  }, []);
 
   const getStatusColor = (status: string) => {
     switch (status) {

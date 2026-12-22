@@ -1,51 +1,49 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { requireUser } from '@/lib/api-auth';
+import { badRequest, readJsonObject, serverError } from '@/lib/api-utils';
+import { rateLimit, tooManyRequests } from '@/lib/rate-limit';
+import {
+  LICENSE_MESSAGES,
+  asHostname,
+  licenseServerNotConfigured,
+  lookupDomainRegistration,
+} from '@/lib/license-server';
 
+/**
+ * Registration / subscription status of a storefront domain, for the domain
+ * monitor that runs for signed-in users. Returns the three status fields the
+ * monitor reads and nothing else about the client record.
+ *
+ * 200 is a definite answer; 429 and 5xx mean "could not find out".
+ */
 export async function POST(request: NextRequest) {
+  const auth = await requireUser();
+  if (!auth.ok) return auth.response;
+
+  const limit = rateLimit(`check-domain:${auth.user.id}`, 30, 60_000);
+  if (!limit.ok) return tooManyRequests(limit.retryAfterSeconds);
+
+  const body = await readJsonObject(request);
+  const domain = asHostname(body.domain);
+  if (!domain) return badRequest('A valid domain is required');
+
   try {
-    const body = await request.json();
-    const { domain } = body;
+    const result = await lookupDomainRegistration(domain);
 
-    if (!domain) {
-      return NextResponse.json({
-        success: false,
-        error: 'Domain is required'
-      }, { status: 400 });
+    if (result.outcome === 'not_configured') return licenseServerNotConfigured();
+    if (result.outcome === 'unreachable') {
+      return NextResponse.json({ success: false, error: LICENSE_MESSAGES.unreachable }, { status: 502 });
     }
 
-    const adminPanelUrl = process.env.ADMIN_PANEL_URL || process.env.NEXT_PUBLIC_ADMIN_PANEL_URL || 'http://localhost:3000';
-    const url = `${adminPanelUrl}/api/saas/check-domain`;
-
-    console.log('Checking domain in admin database:', { domain, adminPanelUrl });
-
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ domain }),
-    });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      return NextResponse.json({
-        success: false,
-        error: `Admin panel responded with status ${response.status}: ${errorText}`,
-        status: response.status
-      });
-    }
-
-    const result = await response.json();
-    
     return NextResponse.json({
       success: true,
-      result: result
+      result: {
+        exists: result.exists,
+        domain,
+        client: result.client,
+      },
     });
-
   } catch (error) {
-    console.error('Domain check error:', error);
-    return NextResponse.json({
-      success: false,
-      error: error instanceof Error ? error.message : 'Unknown error occurred'
-    }, { status: 500 });
+    return serverError('debug/check-domain', error);
   }
 }

@@ -9,12 +9,10 @@ import { MobileNav } from '@/components/layout/MobileNav';
 import { Footer } from '@/components/layout/Footer';
 import { Button } from '@/components/ui/button';
 import { ThemedButton } from '@/components/ui/themed-button';
-import { Toaster } from '@/components/ui/toaster';
 
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
-import { InputOTP, InputOTPGroup, InputOTPSlot } from '@/components/ui/input-otp';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
 import { Mail, ArrowLeft, User, FileText } from 'lucide-react';
@@ -51,6 +49,10 @@ function RegisterContent() {
       // Show a message about magic link usage
       setSuccess('🎉 You\'re joining via a special invitation link! Your account will be automatically approved.');
     }
+
+    if (searchParams.get('error')) {
+      setEmailError('That verification link is invalid or has expired. Please request a new code.');
+    }
   }, [searchParams]);
 
   // Helper function to detect if input is email or phone number
@@ -72,23 +74,6 @@ function RegisterContent() {
     // Default to email if uncertain
     return 'email';
   };
-
-  // Helper function to format phone number to E.164 format
-  const formatPhoneNumber = (phone: string): string => {
-    // Remove all non-digit characters except +
-    let cleaned = phone.replace(/[^\d+]/g, '');
-    
-    // If it doesn't start with +, assume it's a US number and add +1
-    if (!cleaned.startsWith('+')) {
-      cleaned = '+1' + cleaned;
-    }
-    
-    return cleaned;
-  };
-
-
-
-
 
   const verifyOtp = async () => {
     setVerifying(true);
@@ -142,6 +127,7 @@ function RegisterContent() {
           // Auto-login after verification for auto-approved accounts
           const login = await signIn('credentials', {
             email,
+            loginToken: data.loginToken,
             redirect: false,
           });
 
@@ -156,6 +142,7 @@ function RegisterContent() {
         // Auto-login after verification for approved accounts
         const login = await signIn('credentials', {
           email,
+          loginToken: data.loginToken,
           redirect: false,
         });
 
@@ -191,11 +178,7 @@ function RegisterContent() {
         // Send OTP via email
         const res = await fetch('/api/email/send', {
           method: 'POST',
-          body: JSON.stringify({
-            to: email,
-            subject: 'Your Verification Code',
-            message: 'Your verification code has been sent.',
-          }),
+          body: JSON.stringify({ to: email }),
           headers: { 'Content-Type': 'application/json' },
         });
 
@@ -204,17 +187,17 @@ function RegisterContent() {
         if (res.ok) {
           setSuccess('Verification code sent to your email successfully!');
           setStep('otp');
+        } else if (data.codeAlreadySent) {
+          setSuccess('A code was sent to your email a moment ago. Enter it below.');
+          setStep('otp');
         } else {
           setEmailError(data.error || 'Failed to send email.');
         }
       } else {
         // Send OTP via SMS
-        const formattedPhone = formatPhoneNumber(email);
         const res = await fetch('/api/twilio/send-sms', {
           method: 'POST',
-          body: JSON.stringify({
-            to: formattedPhone,
-          }),
+          body: JSON.stringify({ to: email }),
           headers: { 'Content-Type': 'application/json' },
         });
 
@@ -222,6 +205,9 @@ function RegisterContent() {
 
         if (res.ok) {
           setSuccess('Verification code sent to your phone successfully!');
+          setStep('otp');
+        } else if (data.codeAlreadySent) {
+          setSuccess('A code was sent to your phone a moment ago. Enter it below.');
           setStep('otp');
         } else {
           setEmailError(data.error || 'Failed to send SMS.');
@@ -246,11 +232,7 @@ function RegisterContent() {
         // Resend OTP via email
         const res = await fetch('/api/email/send', {
           method: 'POST',
-          body: JSON.stringify({
-            to: email,
-            subject: 'Your Verification Code',
-            message: 'Your verification code has been sent.',
-          }),
+          body: JSON.stringify({ to: email }),
           headers: { 'Content-Type': 'application/json' },
         });
 
@@ -263,12 +245,9 @@ function RegisterContent() {
         }
       } else {
         // Resend OTP via SMS
-        const formattedPhone = formatPhoneNumber(email);
         const res = await fetch('/api/twilio/send-sms', {
           method: 'POST',
-          body: JSON.stringify({
-            to: formattedPhone,
-          }),
+          body: JSON.stringify({ to: email }),
           headers: { 'Content-Type': 'application/json' },
         });
 
@@ -497,7 +476,7 @@ function RegisterContent() {
               
               <div className="text-center">
                 <p className="text-sm text-muted-foreground">
-                  Didn't receive the code?{' '}
+                  Didn&apos;t receive the code?{' '}
                   <Button
                     variant="link"
                     size="sm"
@@ -528,7 +507,6 @@ function RegisterContent() {
 
       <Footer />
       <MobileNav />
-      <Toaster />
     </div>
     </>
   );

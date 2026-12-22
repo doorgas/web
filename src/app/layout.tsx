@@ -1,8 +1,6 @@
 import type { Metadata } from "next";
 import "./globals.css";
 import { Toaster } from "@/components/ui/toaster"
-import { Toaster as Sonner } from "@/components/ui/sonner"
-import { TooltipProvider } from "@/components/ui/tooltip"
 import { CartProvider } from "@/contexts/CartContext"
 import { SessionProvider } from "@/components/providers/SessionProvider"
 import { ChatProvider } from "@/contexts/ChatContext"
@@ -25,18 +23,15 @@ export default function RootLayout({
       <body>
         <SessionProvider>
           <ThemeProvider>
-            <TooltipProvider>
-              <CartProvider>
-                <ChatProvider>
-                  <AuthenticatedLicenseGuard>
-                    <Toaster />
-                    <Sonner />
-                    <IncomingCallPopup />
-                    {children}
-                  </AuthenticatedLicenseGuard>
-                </ChatProvider>
-              </CartProvider>
-            </TooltipProvider>
+            <CartProvider>
+              <ChatProvider>
+                <AuthenticatedLicenseGuard>
+                  <Toaster />
+                  <IncomingCallPopup />
+                  {children}
+                </AuthenticatedLicenseGuard>
+              </ChatProvider>
+            </CartProvider>
           </ThemeProvider>
         </SessionProvider>
       </body>

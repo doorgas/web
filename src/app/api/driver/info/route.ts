@@ -1,56 +1,31 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { db } from '@/lib/db';
-import { user, drivers } from '@/lib/schema';
+import { NextResponse } from 'next/server';
 import { eq } from 'drizzle-orm';
+import { db } from '@/lib/db';
+import { user } from '@/lib/schema';
+import { requireDriver } from '@/lib/api-auth';
+import { serverError } from '@/lib/api-utils';
 
-export async function GET(req: NextRequest) {
+/** The signed-in driver's own profile. */
+export async function GET() {
+  const auth = await requireDriver();
+  if (!auth.ok) return auth.response;
+
   try {
-    const { searchParams } = new URL(req.url);
-    const userId = searchParams.get('userId');
+    const driver = auth.driver;
 
-    if (!userId) {
-      return NextResponse.json(
-        { success: false, error: 'User ID is required' },
-        { status: 400 }
-      );
-    }
-
-    // Get driver information
-    const driverData = await db
-      .select({
-        id: drivers.id,
-        name: user.name,
-        email: user.email,
-        phone: user.phone,
-        status: drivers.status,
-        vehicleType: drivers.vehicleType,
-        vehiclePlateNumber: drivers.vehiclePlateNumber,
-        baseLocation: drivers.baseLocation,
-        currentLatitude: drivers.currentLatitude,
-        currentLongitude: drivers.currentLongitude,
-        currentAddress: drivers.currentAddress,
-      })
-      .from(drivers)
-      .innerJoin(user, eq(drivers.userId, user.id))
-      .where(eq(drivers.userId, userId))
+    const [account] = await db
+      .select({ name: user.name, email: user.email, phone: user.phone })
+      .from(user)
+      .where(eq(user.id, auth.user.id))
       .limit(1);
-
-    if (driverData.length === 0) {
-      return NextResponse.json(
-        { success: false, error: 'Driver not found' },
-        { status: 404 }
-      );
-    }
-
-    const driver = driverData[0];
 
     return NextResponse.json({
       success: true,
       driver: {
         id: driver.id,
-        name: driver.name || '',
-        email: driver.email || '',
-        phone: driver.phone || '',
+        name: account?.name || auth.user.name || '',
+        email: account?.email || auth.user.email || '',
+        phone: account?.phone || '',
         status: driver.status || 'offline',
         vehicleType: driver.vehicleType || '',
         vehiclePlateNumber: driver.vehiclePlateNumber || '',
@@ -58,14 +33,9 @@ export async function GET(req: NextRequest) {
         currentLatitude: driver.currentLatitude ? parseFloat(driver.currentLatitude.toString()) : undefined,
         currentLongitude: driver.currentLongitude ? parseFloat(driver.currentLongitude.toString()) : undefined,
         currentAddress: driver.currentAddress || '',
-      }
+      },
     });
-
   } catch (error) {
-    console.error('Error fetching driver info:', error);
-    return NextResponse.json(
-      { success: false, error: 'Failed to fetch driver information' },
-      { status: 500 }
-    );
+    return serverError('driver/info', error, 'Failed to fetch driver information');
   }
 }

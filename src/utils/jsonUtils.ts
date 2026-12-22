@@ -6,9 +6,16 @@
  * Recursively parse JSON until we get a non-string value
  * Handles cases where JSON has been encoded multiple times
  */
-export function deepParseJSON(value: any): any {
+const MAX_DECODE_DEPTH = 5;
+
+export function deepParseJSON(value: any, depth = 0): any {
   // If it's not a string, return as-is
   if (typeof value !== 'string') {
+    return value;
+  }
+
+  // Values are encoded two or three times at most; stop on anything deeper
+  if (depth >= MAX_DECODE_DEPTH) {
     return value;
   }
 
@@ -23,7 +30,7 @@ export function deepParseJSON(value: any): any {
     
     // If the result is still a string, parse it again recursively
     if (typeof parsed === 'string') {
-      return deepParseJSON(parsed);
+      return deepParseJSON(parsed, depth + 1);
     }
     
     // Return the parsed value
@@ -76,18 +83,25 @@ export function normalizeVariationAttributes(variationAttributes: any): any[] {
   }
   
   // Normalize each attribute in the array
-  return parsed.map((attr: any) => {
+  const normalized: any[] = [];
+
+  for (const attr of parsed) {
     // Handle case where attr itself might be JSON encoded
     const normalizedAttr = deepParseJSON(attr);
+
+    // Skip entries that are not attribute objects (null, numbers, stray strings)
+    if (!normalizedAttr || typeof normalizedAttr !== 'object' || Array.isArray(normalizedAttr)) {
+      continue;
+    }
     
     // Parse values array properly
     let values: any[] = [];
     if (normalizedAttr.values) {
       const parsedValues = parseJsonArray(normalizedAttr.values);
-      values = parsedValues.map((value: any) => {
-        // Handle case where value might be JSON encoded
-        const normalizedValue = deepParseJSON(value);
-        
+      values = parsedValues
+        .map((value: any) => deepParseJSON(value))
+        .filter((normalizedValue: any) => normalizedValue !== null && normalizedValue !== undefined)
+        .map((normalizedValue: any) => {
         // Ensure consistent value structure
         return {
           id: normalizedValue.id || normalizedValue.value || normalizedValue,
@@ -100,14 +114,16 @@ export function normalizeVariationAttributes(variationAttributes: any): any[] {
     }
     
     // Ensure consistent structure
-    return {
+    normalized.push({
       id: normalizedAttr.id || normalizedAttr.name,
       name: normalizedAttr.name || '',
       type: normalizedAttr.type || 'select',
-      slug: normalizedAttr.slug || normalizedAttr.name?.toLowerCase().replace(/[^a-z0-9]/g, '-') || '',
+      slug: normalizedAttr.slug || (typeof normalizedAttr.name === 'string' ? normalizedAttr.name.toLowerCase().replace(/[^a-z0-9]/g, '-') : ''),
       values: values
-    };
-  });
+    });
+  }
+
+  return normalized;
 }
 
 /**

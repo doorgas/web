@@ -8,7 +8,53 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Loader2, Key, Shield, CheckCircle, AlertCircle } from 'lucide-react';
-import { getCurrentDomain } from '@/lib/license';
+import { clearLicenseCheckCache, getCurrentDomain } from '@/lib/license';
+
+// Query values are never echoed into the page: known statuses are mapped to
+// fixed labels and anything else is described generically.
+const STATUS_LABELS: Record<string, string> = {
+  inactive: 'inactive',
+  suspended: 'suspended',
+  pending: 'pending',
+  cancelled: 'cancelled',
+  canceled: 'cancelled',
+  expired: 'expired',
+  trial: 'in trial',
+  past_due: 'past due',
+  unpaid: 'unpaid',
+  disabled: 'disabled',
+};
+
+function describeStatus(status: string | null): string | null {
+  return status ? STATUS_LABELS[status.toLowerCase()] ?? null : null;
+}
+
+function redirectReasonMessage(params: URLSearchParams): string {
+  const errorType = params.get('error');
+  const statusLabel = describeStatus(params.get('status'));
+
+  switch (errorType) {
+    case 'domain_not_found':
+      return 'This domain is not registered in the admin panel. Please contact your administrator to register this domain as a SAAS client.';
+    case 'client_status':
+      return statusLabel
+        ? `Your SAAS client account status is "${statusLabel}" and not active. Please contact your administrator to activate your account.`
+        : 'Your SAAS client account status is not active. Please contact your administrator to activate your account.';
+    case 'subscription_status':
+      return statusLabel
+        ? `Your subscription status is "${statusLabel}" and not active. Please contact your administrator to renew your subscription.`
+        : 'Your subscription status is not active. Please contact your administrator to renew your subscription.';
+    case 'subscription_expired': {
+      const expiry = params.get('expiry');
+      const expiryTime = expiry && expiry.length <= 40 ? Date.parse(expiry) : NaN;
+      return Number.isNaN(expiryTime)
+        ? 'Your subscription has expired. Please contact your administrator to renew your subscription.'
+        : `Your subscription expired on ${new Date(expiryTime).toLocaleDateString()}. Please contact your administrator to renew your subscription.`;
+    }
+    default:
+      return '';
+  }
+}
 
 export default function LicenseSetupPage() {
   const router = useRouter();
@@ -31,20 +77,9 @@ export default function LicenseSetupPage() {
     }, 500);
     
     // Check if redirected here due to domain verification failure
-    const urlParams = new URLSearchParams(window.location.search);
-    const errorType = urlParams.get('error');
-    const status = urlParams.get('status');
-    const expiry = urlParams.get('expiry');
-    
-    if (errorType === 'domain_not_found') {
-      setError('This domain is not registered in the admin panel. Please contact your administrator to register this domain as a SAAS client.');
-    } else if (errorType === 'client_status') {
-      setError(`Your SAAS client account status is "${status}" and not active. Please contact your administrator to activate your account.`);
-    } else if (errorType === 'subscription_status') {
-      setError(`Your subscription status is "${status}" and not active. Please contact your administrator to renew your subscription.`);
-    } else if (errorType === 'subscription_expired') {
-      const expiryDate = expiry ? new Date(expiry).toLocaleDateString() : 'unknown';
-      setError(`Your subscription expired on ${expiryDate}. Please contact your administrator to renew your subscription.`);
+    const redirectReason = redirectReasonMessage(new URLSearchParams(window.location.search));
+    if (redirectReason) {
+      setError(redirectReason);
     }
 
     return () => clearTimeout(timer);
@@ -67,19 +102,16 @@ export default function LicenseSetupPage() {
         if (result.valid && result.globallyVerified) {
           // License is already globally verified, redirect to home
           // Only redirect if we're confident the license is truly valid
-          console.log('License already globally verified, redirecting to home');
           // Use window.location.href for more reliable redirect that bypasses middleware issues
           window.location.href = '/';
           return;
         }
-        if (result.valid && !result.globallyVerified && result.licenseKey) {
+        if (result.valid && !result.globallyVerified && typeof result.licenseKey === 'string') {
           // License exists but not verified, pre-fill the form
           setLicenseKey(result.licenseKey);
-          console.log('Found existing license key for domain');
         }
       }
-    } catch (error) {
-      console.log('No existing license found for domain:', error);
+    } catch {
       // Silently handle error - don't redirect or set error state
       // This prevents redirect loops when license check fails
     }
@@ -129,9 +161,9 @@ export default function LicenseSetupPage() {
         })
       });
 
-      const result = await response.json();
+      const result = await response.json().catch(() => null);
 
-      if (result.success && result.result?.valid) {
+      if (result?.success && result.result?.valid) {
         // Set up global license verification - this is the only thing that matters
         try {
           const globalSetupResponse = await fetch('/api/license/setup-global', {
@@ -146,33 +178,25 @@ export default function LicenseSetupPage() {
           });
           
           if (globalSetupResponse.ok) {
-            console.log('License globally activated - will work across all browsers now');
-            
-            // Set persistent session cookie for page refreshes (30 minutes)
-            const sessionData = {
-              domain: currentDomain || window.location.hostname,
-              verified: true,
-              expiresAt: Date.now() + (30 * 60 * 1000), // 30 minutes
-              timestamp: Date.now()
-            };
-            document.cookie = `license_session=${encodeURIComponent(JSON.stringify(sessionData))}; path=/; max-age=${30 * 60}; SameSite=Lax`;
-            
+            // The licence is now active for every browser; drop the cached "not activated" answer.
+            clearLicenseCheckCache();
+
             // Redirect to home page
             router.push('/');
-            // router.refresh(); // DISABLED: Prevent automatic refresh
             return;
           } else {
-            const globalError = await globalSetupResponse.json();
-            setError(`Failed to activate license globally: ${globalError.error || 'Unknown error'}`);
+            const globalError = await globalSetupResponse.json().catch(() => null);
+            const reason = typeof globalError?.error === 'string' ? globalError.error : 'Unknown error';
+            setError(`Failed to activate license globally: ${reason}`);
             return;
           }
-        } catch (globalError) {
-          setError(`Failed to set up global license: ${globalError instanceof Error ? globalError.message : 'Unknown error'}`);
+        } catch {
+          setError('Failed to set up global license. Please check your connection and try again.');
           return;
         }
       } else {
-        const errorMessage = result.result?.error || result.error || 'Failed to verify license key';
-        setError(errorMessage);
+        const errorMessage = result?.result?.error || result?.error;
+        setError(typeof errorMessage === 'string' && errorMessage ? errorMessage : 'Failed to verify license key');
       }
     } catch (error) {
       console.error('License setup error:', error);
@@ -327,12 +351,6 @@ export default function LicenseSetupPage() {
                   <div className="flex items-center gap-2 text-red-600">
                     <div className="w-1.5 h-1.5 bg-red-400 rounded-full"></div>
                     <span>Connection failed - check admin panel URL configuration</span>
-                  </div>
-                  <div className="flex items-center gap-2 text-blue-600">
-                    <div className="w-1.5 h-1.5 bg-blue-400 rounded-full"></div>
-                    <a href="/test-admin-connection" className="underline hover:no-underline">
-                      Use advanced connection testing tool
-                    </a>
                   </div>
                 </>
               )}

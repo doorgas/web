@@ -7,7 +7,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 
 export default function TestAdminConnection() {
-  const [adminUrl, setAdminUrl] = useState(process.env.NEXT_PUBLIC_ADMIN_PANEL_URL || '');
+  const [adminUrl, setAdminUrl] = useState('');
   const [testResults, setTestResults] = useState<any>(null);
   const [loading, setLoading] = useState(false);
   const [licenseKey, setLicenseKey] = useState('');
@@ -27,7 +27,6 @@ export default function TestAdminConnection() {
 
     // Test 1: Basic connectivity kk
     try {
-      console.log('Testing basic connectivity to:', adminUrl);
       const response = await fetch(adminUrl, {
         method: 'GET',
         mode: 'cors', // Explicitly set CORS mode
@@ -58,7 +57,6 @@ export default function TestAdminConnection() {
     // Test 2: API endpoint test
     try {
       const apiUrl = `${adminUrl}/api/test/ping`;
-      console.log('Testing API endpoint:', apiUrl);
       
       const response = await fetch(apiUrl, {
         method: 'GET',
@@ -98,7 +96,6 @@ export default function TestAdminConnection() {
     // Test 3: License verification endpoint
     try {
       const licenseUrl = `${adminUrl}/api/saas/verify-license`;
-      console.log('Testing license endpoint:', licenseUrl);
       
       const response = await fetch(licenseUrl, {
         method: 'POST',
@@ -153,7 +150,6 @@ export default function TestAdminConnection() {
     setLicenseTestResult(null);
 
     try {
-      console.log('Testing license verification with key:', licenseKey.substring(0, 10) + '...');
       
       const licenseUrl = `${adminUrl}/api/saas/verify-license`;
       const response = await fetch(licenseUrl, {
@@ -212,8 +208,6 @@ export default function TestAdminConnection() {
 
     try {
       const currentDomain = window.location.hostname;
-      console.log('Checking if domain exists in admin database:', currentDomain);
-      
       const response = await fetch('/api/debug/check-domain', {
         method: 'POST',
         headers: {
@@ -471,27 +465,11 @@ export default function TestAdminConnection() {
                     <h4 className="font-medium text-green-800 mb-3">SAAS Client Found</h4>
                     <div className="grid grid-cols-2 gap-3 text-sm">
                       <div>
-                        <span className="font-medium text-green-700">Company:</span>
-                        <p className="text-green-600">{domainCheckResult.result.client.companyName}</p>
-                      </div>
-                      <div>
-                        <span className="font-medium text-green-700">Contact Email:</span>
-                        <p className="text-green-600">{domainCheckResult.result.client.contactEmail}</p>
-                      </div>
-                      <div>
-                        <span className="font-medium text-green-700">Website Domain:</span>
-                        <p className="text-green-600 font-mono">{domainCheckResult.result.client.websiteDomain}</p>
-                      </div>
-                      <div>
-                        <span className="font-medium text-green-700">Website URL:</span>
-                        <p className="text-green-600">{domainCheckResult.result.client.websiteUrl}</p>
-                      </div>
-                      <div>
                         <span className="font-medium text-green-700">Status:</span>
                         <span className={`px-2 py-1 rounded text-xs font-medium ${
                           domainCheckResult.result.client.status === 'active' ? 'text-green-600 bg-green-100' : 'text-red-600 bg-red-100'
                         }`}>
-                          {domainCheckResult.result.client.status.toUpperCase()}
+                          {String(domainCheckResult.result.client.status ?? 'unknown').toUpperCase()}
                         </span>
                       </div>
                       <div>
@@ -499,29 +477,8 @@ export default function TestAdminConnection() {
                         <span className={`px-2 py-1 rounded text-xs font-medium ${
                           domainCheckResult.result.client.subscriptionStatus === 'active' ? 'text-green-600 bg-green-100' : 'text-yellow-600 bg-yellow-100'
                         }`}>
-                          {domainCheckResult.result.client.subscriptionStatus.toUpperCase()}
+                          {String(domainCheckResult.result.client.subscriptionStatus ?? 'unknown').toUpperCase()}
                         </span>
-                      </div>
-                      <div>
-                        <span className="font-medium text-green-700">Subscription Type:</span>
-                        <p className="text-green-600">{domainCheckResult.result.client.subscriptionType}</p>
-                      </div>
-                      <div>
-                        <span className="font-medium text-green-700">License Key:</span>
-                        <p className="text-green-600 font-mono">{domainCheckResult.result.client.licenseKey}</p>
-                      </div>
-                      <div>
-                        <span className="font-medium text-green-700">Created:</span>
-                        <p className="text-green-600">{new Date(domainCheckResult.result.client.createdAt).toLocaleDateString()}</p>
-                      </div>
-                      <div>
-                        <span className="font-medium text-green-700">Last Access:</span>
-                        <p className="text-green-600">
-                          {domainCheckResult.result.client.lastAccessDate 
-                            ? new Date(domainCheckResult.result.client.lastAccessDate).toLocaleDateString()
-                            : 'Never'
-                          }
-                        </p>
                       </div>
                     </div>
                     
@@ -534,12 +491,6 @@ export default function TestAdminConnection() {
                       </div>
                     )}
 
-                    <div className="mt-3 pt-3 border-t border-green-200 text-xs text-green-600">
-                      <div className="flex justify-between">
-                        <span>Exact Match: {domainCheckResult.result.exactMatch ? 'Yes' : 'No'}</span>
-                        <span>Total Matches: {domainCheckResult.result.allMatches}</span>
-                      </div>
-                    </div>
                   </div>
                 )}
 
@@ -547,7 +498,7 @@ export default function TestAdminConnection() {
                   <div className="bg-red-50 border border-red-200 rounded p-4">
                     <h4 className="font-medium text-red-800 mb-2">Domain Not Found</h4>
                     <p className="text-sm text-red-600">
-                      The domain <code className="bg-red-100 px-1 py-0.5 rounded font-mono">{domainCheckResult.checkedDomain}</code> was not found in the admin panel's SAAS clients database.
+                      The domain <code className="bg-red-100 px-1 py-0.5 rounded font-mono">{domainCheckResult.checkedDomain}</code> was not found in the admin panel&apos;s SAAS clients database.
                     </p>
                     <div className="mt-3 text-xs text-red-600">
                       <p>Possible reasons:</p>
@@ -590,9 +541,6 @@ export default function TestAdminConnection() {
               </div>
               <div>
                 <span className="font-medium">Current URL:</span> {typeof window !== 'undefined' ? window.location.origin : 'N/A'}
-              </div>
-              <div>
-                <span className="font-medium">Environment Admin URL:</span> {process.env.NEXT_PUBLIC_ADMIN_PANEL_URL || 'Not set'}
               </div>
               <div>
                 <span className="font-medium">User Agent:</span> {typeof navigator !== 'undefined' ? navigator.userAgent.split(' ')[0] : 'N/A'}

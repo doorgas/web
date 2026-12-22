@@ -29,12 +29,12 @@ The debug page will show you:
 
 #### Issue 1: Environment Variables Not Set
 **Symptoms:** ADMIN_DB_* variables show "NOT_SET"
-**Solution:** Add these to Vercel environment variables:
+**Solution:** Add these to Vercel environment variables (real values belong in the hosting dashboard only, never in this repository):
 ```
-ADMIN_DB_HOST=82.197.82.184
-ADMIN_DB_USER=u564818703_fldeup
-ADMIN_DB_PASS=AlAQOh3Ys
-ADMIN_DB_NAME=u564818703_fldeup
+ADMIN_DB_HOST=your-database-host
+ADMIN_DB_USER=your-database-user
+ADMIN_DB_PASS=your-database-password
+ADMIN_DB_NAME=your-database-name
 ```
 
 #### Issue 2: Database Connection Failed

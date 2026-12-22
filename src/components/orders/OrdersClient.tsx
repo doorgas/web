@@ -1,16 +1,14 @@
 'use client'
 
-import { useState, useEffect } from 'react';
+import { memo, useCallback, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { MessageCircle, Phone, MapPin, Clock, Star, CheckCircle } from 'lucide-react';
+import { MessageCircle, Phone, MapPin, Clock, CheckCircle } from 'lucide-react';
 import { Header } from '@/components/layout/Header';
 import { MobileNav } from '@/components/layout/MobileNav';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { DateDisplay } from '@/components/ui/date-display';
-import { formatTimeAMPM } from '@/lib/maps-utils';
 import { useTheme } from '@/components/providers/ThemeProvider';
 import { Skeleton } from '@/components/ui/skeleton';
 
@@ -81,145 +79,54 @@ const getStatusColor = (status: string) => {
   return statusColors[status as keyof typeof statusColors] || 'bg-gray-100 text-gray-800';
 };
 
-interface OrdersClientProps {
-  userId: string;
+const formatStatus = (status: string) => {
+  return status.split('_').map(word => 
+    word.charAt(0).toUpperCase() + word.slice(1)
+  ).join(' ');
+};
+
+const formatDate = (dateString: string) => {
+  const date = new Date(dateString);
+  return date.toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric'
+  });
+};
+
+const formatTime = (dateString: string) => {
+  const date = new Date(dateString);
+  return date.toLocaleTimeString('en-US', {
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true
+  });
+};
+
+const getDriverInitials = (name: string) => {
+  return name.split(' ').map(n => n[0]).join('').toUpperCase();
+};
+
+interface OrderCardProps {
+  order: Order;
+  showActions?: boolean;
+  themeLoading: boolean;
+  completing: boolean;
+  onStartChat: (driverUserId: string, orderId: string) => void;
+  onMarkCompleted: (orderId: string) => void;
 }
 
-export function OrdersClient({ userId }: OrdersClientProps) {
-  const router = useRouter();
-  const [orders, setOrders] = useState<Order[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [completingOrder, setCompletingOrder] = useState<{ [orderId: string]: boolean }>({});
-  const { isLoading: themeLoading } = useTheme();
-
-  useEffect(() => {
-    fetchOrders();
-  }, [userId]);
-
-  const fetchOrders = async () => {
-    try {
-      const response = await fetch(`/api/orders/user/${userId}`);
-      if (response.ok) {
-        const data = await response.json();
-        if (data.success) {
-          console.log('Fetched orders data:', data.orders);
-          // Debug first order's items
-          if (data.orders.length > 0) {
-            console.log('First order items:', data.orders[0].items);
-            data.orders[0].items.forEach((item: any, index: number) => {
-              console.log(`Item ${index}:`, {
-                productName: item.productName,
-                selectedAttributes: item.selectedAttributes,
-                variantSku: item.variantSku,
-                hasSelectedAttributes: !!item.selectedAttributes,
-                selectedAttributesKeys: item.selectedAttributes ? Object.keys(item.selectedAttributes) : []
-              });
-            });
-          }
-          setOrders(data.orders);
-        }
-      }
-    } catch (error) {
-      console.error('Error fetching orders:', error);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleStartChat = async (driverId: string, orderId: string) => {
-    try {
-      // Create or get existing conversation
-      const response = await fetch('/api/chat/conversations', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          driverId,
-          orderId,
-        }),
-      });
-
-      if (response.ok) {
-        const data = await response.json();
-        router.push(`/chat/${data.conversation.id}`);
-      } else {
-        console.error('Failed to create conversation');
-      }
-    } catch (error) {
-      console.error('Error starting chat:', error);
-    }
-  };
-
-  const handleMarkCompleted = async (orderId: string) => {
-    setCompletingOrder(prev => ({ ...prev, [orderId]: true }));
-    
-    try {
-      const response = await fetch(`/api/orders/${orderId}/status`, {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          status: 'completed',
-        }),
-      });
-
-      if (response.ok) {
-        // Refresh orders list to reflect the change
-        fetchOrders();
-      } else {
-        console.error('Failed to mark order as completed');
-      }
-    } catch (error) {
-      console.error('Error marking order as completed:', error);
-    } finally {
-      setCompletingOrder(prev => ({ ...prev, [orderId]: false }));
-    }
-  };
-
-  // Define completed status array
-  const completedStatuses = ['completed', 'cancelled'];
-  
-  // Active orders: All orders that are NOT completed or cancelled
-  const activeOrders = orders.filter(order => 
-    !completedStatuses.includes(order.status)
-  );
-  
-  // Past orders: Only completed or cancelled orders
-  const pastOrders = orders.filter(order => 
-    completedStatuses.includes(order.status)
-  );
-
-  const formatStatus = (status: string) => {
-    return status.split('_').map(word => 
-      word.charAt(0).toUpperCase() + word.slice(1)
-    ).join(' ');
-  };
-
-  const formatDate = (dateString: string) => {
-    const date = new Date(dateString);
-    return date.toLocaleDateString('en-US', {
-      month: 'short',
-      day: 'numeric',
-      year: 'numeric'
-    });
-  };
-
-  const formatTime = (dateString: string) => {
-    const date = new Date(dateString);
-    return date.toLocaleTimeString('en-US', {
-      hour: 'numeric',
-      minute: '2-digit',
-      hour12: true
-    });
-  };
-
-  const getDriverInitials = (name: string) => {
-    return name.split(' ').map(n => n[0]).join('').toUpperCase();
-  };
-
-  const OrderCard = ({ order, showActions = true }: { order: Order; showActions?: boolean }) => (
+// Declared at module level so the cards keep their identity between renders
+// of the list (a component created during render remounts every time).
+const OrderCard = memo(function OrderCard({
+  order,
+  showActions = true,
+  themeLoading,
+  completing,
+  onStartChat,
+  onMarkCompleted,
+}: OrderCardProps) {
+  return (
     <Card className="mb-4">
       <CardHeader className="pb-3">
         <div className="flex justify-between items-start">
@@ -234,7 +141,7 @@ export function OrdersClient({ userId }: OrdersClientProps) {
           </Badge>
         </div>
       </CardHeader>
-      
+    
       <CardContent className="space-y-4">
         <div className="flex justify-between">
           <span className="font-medium">Total: ${order.total.toFixed(2)}</span>
@@ -258,7 +165,7 @@ export function OrdersClient({ userId }: OrdersClientProps) {
                 </div>
               )}
             </div>
-            
+          
             <div className="flex justify-between items-center">
               <div className="flex items-center gap-2">
                 {themeLoading ? (
@@ -290,7 +197,7 @@ export function OrdersClient({ userId }: OrdersClientProps) {
               </div>
             </div>
             <div className="flex justify-between items-center mt-3">
-              
+            
               {/* Delivery Status */}
               {order.deliveryStatus && (
                 <div className="mt-2">
@@ -306,13 +213,13 @@ export function OrdersClient({ userId }: OrdersClientProps) {
                   </span>
                 </div>
               )}
-              
+            
               {showActions && (
                 <div className="flex gap-2">
                   <Button 
                     size="sm" 
                     variant="outline"
-                    onClick={() => order.assignedDriver && handleStartChat(order.assignedDriver.userId, order.id)}
+                    onClick={() => order.assignedDriver && onStartChat(order.assignedDriver.userId, order.id)}
                   >
                     <MessageCircle className="h-4 w-4" />
                   </Button>
@@ -349,7 +256,7 @@ export function OrdersClient({ userId }: OrdersClientProps) {
               </div>
             </div>
           )}
-          
+        
           {order.orderType === 'pickup' && order.pickupLocation ? (
             <div className="mt-1 pl-5">
               <p className="font-medium">{order.pickupLocation.name}</p>
@@ -384,7 +291,7 @@ export function OrdersClient({ userId }: OrdersClientProps) {
                     <span>{item.quantity}x {item.productName}</span>
                     <span>${item.totalPrice.toFixed(2)}</span>
                   </div>
-                  
+                
                   {/* Show selected variant information */}
                   {item.selectedAttributes && Object.keys(item.selectedAttributes).length > 0 && (
                     <div className="mt-1 flex flex-wrap gap-1">
@@ -395,7 +302,7 @@ export function OrdersClient({ userId }: OrdersClientProps) {
                       ))}
                     </div>
                   )}
-                  
+                
                   {/* Show variant SKU if available */}
                   {item.variantSku && (
                     <p className="text-xs text-muted-foreground mt-1">SKU: {item.variantSku}</p>
@@ -419,10 +326,10 @@ export function OrdersClient({ userId }: OrdersClientProps) {
           <div className="border-t pt-4">
             <Button 
               className="w-full bg-green-600 hover:bg-green-700 text-white"
-              onClick={() => handleMarkCompleted(order.id)}
-              disabled={completingOrder[order.id]}
+              onClick={() => onMarkCompleted(order.id)}
+              disabled={completing}
             >
-              {completingOrder[order.id] ? (
+              {completing ? (
                 <>
                   <div className="animate-spin rounded-full h-4 w-4 border-b-2 border-current mr-2"></div>
                   Completing...
@@ -439,6 +346,116 @@ export function OrdersClient({ userId }: OrdersClientProps) {
       </CardContent>
     </Card>
   );
+});
+
+const COMPLETED_STATUSES = ['completed', 'cancelled'];
+
+interface OrdersClientProps {
+  userId: string;
+}
+
+export function OrdersClient({ userId }: OrdersClientProps) {
+  const router = useRouter();
+  const [orders, setOrders] = useState<Order[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [completingOrder, setCompletingOrder] = useState<{ [orderId: string]: boolean }>({});
+  const { isLoading: themeLoading } = useTheme();
+
+  const fetchOrders = useCallback(
+    async (signal?: AbortSignal) => {
+      try {
+        const response = await fetch(`/api/orders/user/${userId}`, { signal });
+        if (response.ok) {
+          const data = await response.json();
+          if (data.success && Array.isArray(data.orders)) {
+            setOrders(data.orders);
+          }
+        }
+      } catch (error) {
+        if (signal?.aborted) return;
+        console.error('Error fetching orders:', error);
+      } finally {
+        if (!signal?.aborted) setLoading(false);
+      }
+    },
+    [userId]
+  );
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchOrders(controller.signal);
+    return () => controller.abort();
+  }, [fetchOrders]);
+
+  const handleStartChat = useCallback(
+    async (driverId: string, orderId: string) => {
+      try {
+        // Create or get existing conversation
+        const response = await fetch('/api/chat/conversations', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            driverId,
+            orderId,
+          }),
+        });
+
+        if (response.ok) {
+          const data = await response.json();
+          router.push(`/chat/${data.conversation.id}`);
+        } else {
+          console.error('Failed to create conversation');
+        }
+      } catch (error) {
+        console.error('Error starting chat:', error);
+      }
+    },
+    [router]
+  );
+
+  const handleMarkCompleted = useCallback(
+    async (orderId: string) => {
+      setCompletingOrder(prev => ({ ...prev, [orderId]: true }));
+
+      try {
+        const response = await fetch(`/api/orders/${orderId}/status`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            status: 'completed',
+          }),
+        });
+
+        if (response.ok) {
+          // Update just this order in place instead of downloading the whole list again
+          setOrders(prev =>
+            prev.map(order => (order.id === orderId ? { ...order, status: 'completed' } : order))
+          );
+        } else {
+          console.error('Failed to mark order as completed');
+          // The order changed on the server (for example it was cancelled): resync once
+          if (response.status === 409 || response.status === 404) {
+            fetchOrders();
+          }
+        }
+      } catch (error) {
+        console.error('Error marking order as completed:', error);
+      } finally {
+        setCompletingOrder(prev => ({ ...prev, [orderId]: false }));
+      }
+    },
+    [fetchOrders]
+  );
+
+  // Active orders: all orders that are NOT completed or cancelled
+  const activeOrders = orders.filter(order => !COMPLETED_STATUSES.includes(order.status));
+
+  // Past orders: only completed or cancelled orders
+  const pastOrders = orders.filter(order => COMPLETED_STATUSES.includes(order.status));
 
   if (loading) {
     return (
@@ -474,7 +491,14 @@ export function OrdersClient({ userId }: OrdersClientProps) {
             {activeOrders.length > 0 ? (
               <>
                 {activeOrders.map(order => (
-                  <OrderCard key={order.id} order={order} />
+                  <OrderCard
+                    key={order.id}
+                    order={order}
+                    themeLoading={themeLoading}
+                    completing={Boolean(completingOrder[order.id])}
+                    onStartChat={handleStartChat}
+                    onMarkCompleted={handleMarkCompleted}
+                  />
                 ))}
                 <Card>
                   <CardContent className="pt-6 pb-4">
@@ -514,7 +538,15 @@ export function OrdersClient({ userId }: OrdersClientProps) {
           <TabsContent value="past" className="space-y-4">
             {pastOrders.length > 0 ? (
               pastOrders.map(order => (
-                <OrderCard key={order.id} order={order} showActions={false} />
+                <OrderCard
+                  key={order.id}
+                  order={order}
+                  showActions={false}
+                  themeLoading={themeLoading}
+                  completing={false}
+                  onStartChat={handleStartChat}
+                  onMarkCompleted={handleMarkCompleted}
+                />
               ))
             ) : (
               <Card>

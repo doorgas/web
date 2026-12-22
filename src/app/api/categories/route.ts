@@ -1,29 +1,35 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextResponse } from 'next/server';
 import { db } from '@/lib/db';
 import { categories, products } from '@/lib/schema';
-import { eq, and, count, desc } from 'drizzle-orm';
+import { eq, and, count } from 'drizzle-orm';
+import { requireUser } from '@/lib/api-auth';
+import { serverError } from '@/lib/api-utils';
 
-export async function GET(req: NextRequest) {
+const CACHE_HEADERS = { 'Cache-Control': 'private, max-age=30' };
+const MAX_CATEGORIES = 200;
+
+export async function GET() {
+  const auth = await requireUser();
+  if (!auth.ok) return auth.response;
+
   try {
     // Fetch active categories with product counts
     const categoriesWithCounts = await db
       .select({
-        category: {
-          id: categories.id,
-          name: categories.name,
-          slug: categories.slug,
-          description: categories.description,
-          image: categories.image,
-          icon: categories.icon,
-          iconName: categories.iconName,
-          isFeatured: categories.isFeatured,
-          sortOrder: categories.sortOrder,
-        },
+        id: categories.id,
+        name: categories.name,
+        slug: categories.slug,
+        description: categories.description,
+        image: categories.image,
+        icon: categories.icon,
+        iconName: categories.iconName,
+        isFeatured: categories.isFeatured,
+        sortOrder: categories.sortOrder,
         productCount: count(products.id),
       })
       .from(categories)
       .leftJoin(
-        products, 
+        products,
         and(
           eq(products.categoryId, categories.id),
           eq(products.isActive, true)
@@ -31,20 +37,20 @@ export async function GET(req: NextRequest) {
       )
       .where(eq(categories.isActive, true))
       .groupBy(categories.id)
-      .orderBy(categories.sortOrder, categories.name);
+      .orderBy(categories.sortOrder, categories.name)
+      .limit(MAX_CATEGORIES);
 
-    // Transform the data
-    const transformedCategories = categoriesWithCounts.map(item => ({
-      id: item.category.id,
-      name: item.category.name,
-      slug: item.category.slug,
-      description: item.category.description,
-      image: item.category.image,
-      icon: item.category.icon,
-      iconName: item.category.iconName,
-      isFeatured: item.category.isFeatured || false,
-      sortOrder: item.category.sortOrder || 0,
-      productCount: item.productCount || 0,
+    const transformedCategories = categoriesWithCounts.map((item) => ({
+      id: item.id,
+      name: item.name,
+      slug: item.slug,
+      description: item.description,
+      image: item.image,
+      icon: item.icon,
+      iconName: item.iconName,
+      isFeatured: item.isFeatured || false,
+      sortOrder: item.sortOrder || 0,
+      productCount: Number(item.productCount) || 0,
     }));
 
     // Add "All" category at the beginning
@@ -61,23 +67,17 @@ export async function GET(req: NextRequest) {
         sortOrder: -1,
         productCount: transformedCategories.reduce((sum, cat) => sum + cat.productCount, 0),
       },
-      ...transformedCategories
+      ...transformedCategories,
     ];
 
-    return NextResponse.json({
-      success: true,
-      data: allCategories
-    });
-
-  } catch (error) {
-    console.error('Error fetching categories:', error);
     return NextResponse.json(
-      { 
-        success: false, 
-        error: 'Failed to fetch categories',
-        details: error instanceof Error ? error.message : 'Unknown error'
+      {
+        success: true,
+        data: allCategories,
       },
-      { status: 500 }
+      { headers: CACHE_HEADERS }
     );
+  } catch (error) {
+    return serverError('categories.list', error, 'Failed to fetch categories');
   }
 }

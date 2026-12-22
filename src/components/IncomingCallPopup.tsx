@@ -2,11 +2,14 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useSession } from 'next-auth/react';
-import DailyIframe from '@daily-co/daily-js';
+import type { DailyCall } from '@daily-co/daily-js';
 import { Phone, PhoneOff, Mic, MicOff } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 
-const POLL_INTERVAL_MS = 3000;
+const POLL_INTERVAL_MS = 5000;
+/** A call nobody answered stops ringing after a minute (the server ignores it from then on). */
+const RING_TIMEOUT_MS = 60_000;
+const MAX_CALL_SECONDS = 4 * 60 * 60;
 
 function createRingtone() {
   const ctx = new AudioContext();
@@ -51,6 +54,7 @@ type IncomingCall = {
   conversationId: string;
   callerId: string;
   callerName: string | null;
+  isSupport?: boolean;
   status: string;
   createdAt: string;
 };
@@ -61,14 +65,30 @@ type CreateRoomResponse = {
   roomName?: string;
 };
 
-async function patchCallStatus(callId: string, status: string, duration?: number) {
+type CallState = 'ringing' | 'joining' | 'joined' | 'idle';
+
+type TrackEvent = {
+  participant?: { local?: boolean; session_id?: string } | null;
+  track?: MediaStreamTrack | null;
+};
+
+async function patchCallStatus(callId: string, status: 'answered' | 'ended' | 'missed', duration?: number) {
+  const seconds = duration == null ? undefined : Math.min(Math.max(Math.round(duration), 0), MAX_CALL_SECONDS);
   try {
-    await fetch(`/api/chat/calls/${callId}`, {
+    const res = await fetch(`/api/chat/calls/${encodeURIComponent(callId)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ status, ...(duration != null && { duration }) }),
+      body: JSON.stringify({ status, ...(seconds != null && { duration: seconds }) }),
+      keepalive: true,
     });
-  } catch {}
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+function removeRemoteAudio() {
+  document.querySelectorAll('audio[id^="daily-audio-"]').forEach((el) => el.remove());
 }
 
 function formatDuration(seconds: number) {
@@ -79,51 +99,94 @@ function formatDuration(seconds: number) {
 
 export default function IncomingCallPopup() {
   const { data: session } = useSession();
+  const userId = session?.user?.id;
 
   // Polling state
   const [incomingCall, setIncomingCall] = useState<IncomingCall | null>(null);
   const dismissedCallsRef = useRef<Set<string>>(new Set());
 
   // In-call state
-  const [callState, setCallState] = useState<'ringing' | 'joining' | 'joined' | 'idle'>('idle');
+  const [callState, setCallStateValue] = useState<CallState>('idle');
+  const callStateRef = useRef<CallState>('idle');
   const [muted, setMuted] = useState(false);
   const [duration, setDuration] = useState(0);
   const [error, setError] = useState<string | null>(null);
-  const callObjectRef = useRef<ReturnType<typeof DailyIframe.createCallObject> | null>(null);
+  const callObjectRef = useRef<DailyCall | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const joinStartRef = useRef(0);
+  const acceptingRef = useRef(false);
+  const unmountedRef = useRef(false);
 
-  // Poll for incoming calls
+  /** The ref mirrors the state so the poll timer never has to be rebuilt. */
+  const setCallState = useCallback((next: CallState) => {
+    callStateRef.current = next;
+    setCallStateValue(next);
+  }, []);
+
+  // Poll for incoming calls: only while signed in and the tab is visible, one
+  // request at a time, and not while a call is being joined or running.
   useEffect(() => {
-    if (!session?.user?.id) return;
+    if (!userId) return;
 
-    let mounted = true;
+    let stopped = false;
+    let inFlight = false;
+    let interval: ReturnType<typeof setInterval> | null = null;
+
+    const stop = () => {
+      stopped = true;
+      if (interval) { clearInterval(interval); interval = null; }
+    };
+
     const poll = async () => {
-      try {
-        const res = await fetch('/api/chat/calls/incoming');
-        if (!res.ok) return;
-        const data = await res.json();
-        if (!mounted) return;
+      if (stopped || inFlight) return;
+      if (document.visibilityState !== 'visible') return;
+      const state = callStateRef.current;
+      if (state === 'joining' || state === 'joined' || acceptingRef.current) return;
 
-        if (data.call && !dismissedCallsRef.current.has(data.call.id)) {
-          if (callState === 'idle') {
-            setIncomingCall(data.call);
+      inFlight = true;
+      try {
+        const res = await fetch('/api/chat/calls/incoming', { cache: 'no-store' });
+        if (stopped) return;
+        if (res.status === 401) {
+          // Signed out (or the session ended): nothing to poll for any more.
+          stop();
+          return;
+        }
+        if (!res.ok) return;
+        const data: { call?: IncomingCall | null } = await res.json();
+        if (stopped || acceptingRef.current) return;
+
+        const call = data.call;
+        const current = callStateRef.current;
+        if (call && typeof call.id === 'string' && !dismissedCallsRef.current.has(call.id)) {
+          if (current === 'idle') {
+            setIncomingCall(call);
             setCallState('ringing');
           }
-        } else if (callState === 'ringing') {
+        } else if (current === 'ringing') {
           setIncomingCall(null);
           setCallState('idle');
         }
-      } catch {}
+      } catch {
+        // Network hiccup: try again on the next tick.
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') poll();
     };
 
     poll();
-    const interval = setInterval(poll, POLL_INTERVAL_MS);
+    interval = setInterval(poll, POLL_INTERVAL_MS);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
     return () => {
-      mounted = false;
-      clearInterval(interval);
+      stop();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [session?.user?.id, callState]);
+  }, [userId, setCallState]);
 
   const stopTimer = useCallback(() => {
     if (timerRef.current) {
@@ -133,34 +196,56 @@ export default function IncomingCallPopup() {
   }, []);
 
   const destroyCallObject = useCallback(async () => {
-    const co = callObjectRef.current;
-    if (!co) return;
-    try { await co.leave().catch(() => {}); } finally {
-      try { co.destroy(); } catch {}
-      callObjectRef.current = null;
-    }
     stopTimer();
+    const co = callObjectRef.current;
+    callObjectRef.current = null;
+    if (co) {
+      try { await co.leave().catch(() => {}); } finally {
+        try { co.destroy(); } catch {}
+      }
+    }
+    removeRemoteAudio();
   }, [stopTimer]);
 
+  const resetCall = useCallback(() => {
+    setCallState('idle');
+    setIncomingCall(null);
+    setMuted(false);
+    setDuration(0);
+  }, [setCallState]);
+
   const accept = useCallback(async () => {
-    if (!incomingCall) return;
+    if (!incomingCall || acceptingRef.current) return;
+    acceptingRef.current = true;
+    const call = incomingCall;
     setCallState('joining');
     setError(null);
 
+    let answered = false;
     try {
-      patchCallStatus(incomingCall.id, 'answered');
+      // The server only hands out a room token for a call that was accepted.
+      answered = await patchCallStatus(call.id, 'answered');
+      if (!answered) throw new Error('unavailable');
 
       const res = await fetch('/api/create-room', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ conversationId: incomingCall.conversationId }),
+        body: JSON.stringify({ conversationId: call.conversationId }),
       });
-      if (!res.ok) throw new Error('Failed to get room');
+      if (!res.ok) throw new Error('room');
       const { url, token } = (await res.json()) as CreateRoomResponse;
 
-      const callObject = DailyIframe.createCallObject();
+      // The call SDK is large and this component is on every page: load it on demand.
+      const { default: DailyIframe } = await import('@daily-co/daily-js');
+      if (unmountedRef.current) {
+        patchCallStatus(call.id, 'ended', 0);
+        return;
+      }
 
-      callObject.on('track-started', (ev: any) => {
+      const callObject = DailyIframe.createCallObject();
+      callObjectRef.current = callObject;
+
+      callObject.on('track-started', (ev: TrackEvent) => {
         if (!ev?.participant || ev.participant.local) return;
         if (!ev.track || ev.track.kind !== 'audio') return;
         const id = `daily-audio-${ev.participant.session_id}`;
@@ -169,7 +254,7 @@ export default function IncomingCallPopup() {
         el.srcObject = new MediaStream([ev.track]);
         el.play().catch(() => {});
       });
-      callObject.on('track-stopped', (ev: any) => {
+      callObject.on('track-stopped', (ev: TrackEvent) => {
         if (!ev?.participant) return;
         document.getElementById(`daily-audio-${ev.participant.session_id}`)?.remove();
       });
@@ -178,49 +263,44 @@ export default function IncomingCallPopup() {
         setCallState('joined');
         setDuration(0);
         joinStartRef.current = Date.now();
+        if (timerRef.current) clearInterval(timerRef.current);
         timerRef.current = setInterval(() => setDuration((d) => d + 1), 1000);
       });
       callObject.on('left-meeting', () => {
         setCallState('idle');
         stopTimer();
-        document.querySelectorAll('audio[id^="daily-audio-"]').forEach((el) => el.remove());
+        removeRemoteAudio();
       });
       callObject.on('participant-left', () => {
         const remaining = Object.keys(callObject.participants());
         if (remaining.length <= 1) {
           const elapsed = joinStartRef.current ? Math.round((Date.now() - joinStartRef.current) / 1000) : 0;
-          if (incomingCall) {
-            patchCallStatus(incomingCall.id, 'ended', elapsed);
-            dismissedCallsRef.current.add(incomingCall.id);
-          }
-          callObject.leave().catch(() => {});
-          try { callObject.destroy(); } catch {}
-          callObjectRef.current = null;
-          stopTimer();
-          document.querySelectorAll('audio[id^="daily-audio-"]').forEach((el) => el.remove());
-          setCallState('idle');
-          setIncomingCall(null);
-          setMuted(false);
-          setDuration(0);
+          patchCallStatus(call.id, 'ended', elapsed);
+          dismissedCallsRef.current.add(call.id);
+          destroyCallObject().then(resetCall);
         }
       });
-      callObject.on('error', (e: any) => {
-        const msg = e?.errorMsg || e?.message || '';
+      callObject.on('error', (e) => {
+        const msg = e?.errorMsg || '';
         const lower = msg.toLowerCase();
         if (['transport', 'disconnected', 'ice', 'network'].some((p) => lower.includes(p))) return;
         setError(msg || 'Call error');
       });
 
-      callObjectRef.current = callObject;
       await callObject.join({ url, token, startVideoOff: true, startAudioOff: false });
       callObject.setLocalVideo(false);
-    } catch (e: any) {
-      setError(e?.message || 'Failed to join call');
-      setCallState('idle');
-      setIncomingCall(null);
+    } catch {
+      dismissedCallsRef.current.add(call.id);
+      if (answered) patchCallStatus(call.id, 'ended', 0);
       await destroyCallObject();
+      if (!unmountedRef.current) {
+        setError('Failed to join call');
+        resetCall();
+      }
+    } finally {
+      acceptingRef.current = false;
     }
-  }, [incomingCall, destroyCallObject, stopTimer]);
+  }, [incomingCall, destroyCallObject, resetCall, setCallState, stopTimer]);
 
   const decline = useCallback(() => {
     if (incomingCall) {
@@ -229,7 +309,7 @@ export default function IncomingCallPopup() {
     }
     setIncomingCall(null);
     setCallState('idle');
-  }, [incomingCall]);
+  }, [incomingCall, setCallState]);
 
   const hangUp = useCallback(async () => {
     if (incomingCall) {
@@ -238,11 +318,8 @@ export default function IncomingCallPopup() {
       dismissedCallsRef.current.add(incomingCall.id);
     }
     await destroyCallObject();
-    setCallState('idle');
-    setIncomingCall(null);
-    setMuted(false);
-    setDuration(0);
-  }, [incomingCall, destroyCallObject]);
+    resetCall();
+  }, [incomingCall, destroyCallObject, resetCall]);
 
   const toggleMute = useCallback(() => {
     const co = callObjectRef.current;
@@ -254,30 +331,43 @@ export default function IncomingCallPopup() {
 
   // Ringtone: play while ringing, stop on accept/decline/unmount
   const ringtoneRef = useRef<{ stop: () => void } | null>(null);
+  const ringingCallId = callState === 'ringing' ? incomingCall?.id : undefined;
   useEffect(() => {
-    if (callState === 'ringing') {
-      try {
-        ringtoneRef.current = createRingtone();
-      } catch {}
-    } else {
-      ringtoneRef.current?.stop();
-      ringtoneRef.current = null;
-    }
+    if (!ringingCallId) return;
+
+    try {
+      ringtoneRef.current = createRingtone();
+    } catch {}
+
+    // Also ends the ring when polling is paused (hidden tab) or offline.
+    const timeout = setTimeout(() => {
+      if (callStateRef.current !== 'ringing') return;
+      dismissedCallsRef.current.add(ringingCallId);
+      setIncomingCall(null);
+      setCallState('idle');
+    }, RING_TIMEOUT_MS);
+
     return () => {
+      clearTimeout(timeout);
       ringtoneRef.current?.stop();
       ringtoneRef.current = null;
     };
-  }, [callState]);
+  }, [ringingCallId, setCallState]);
 
   // Cleanup on unmount
   useEffect(() => {
-    return () => { destroyCallObject(); };
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      destroyCallObject();
+    };
   }, [destroyCallObject]);
 
   // Nothing to show
   if (callState === 'idle' && !incomingCall) return null;
 
-  const callerLabel = incomingCall?.callerName || 'Support';
+  // "Support" is shown only when the server says this is a support conversation.
+  const callerLabel = incomingCall?.isSupport ? 'Support' : incomingCall?.callerName || 'Unknown caller';
 
   // --- Ringing popup ---
   if (callState === 'ringing' && incomingCall) {

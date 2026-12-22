@@ -1,104 +1,87 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextResponse } from 'next/server';
+import { and, desc, eq, notInArray } from 'drizzle-orm';
 import { db } from '@/lib/db';
 import { orders, drivers, user } from '@/lib/schema';
-import { eq, and, notInArray } from 'drizzle-orm';
+import { requireUser } from '@/lib/api-auth';
+import { serverError } from '@/lib/api-utils';
+import { isDatabaseConfigured } from '@/lib/settings';
 
-export async function GET(req: NextRequest) {
+/** The signed-in customer's own most recent order that is still in progress. */
+export async function GET() {
+  const auth = await requireUser();
+  if (!auth.ok) return auth.response;
+
   try {
-    // Check if database configuration is available
-    if (!process.env.DB_HOST || !process.env.DB_USER || !process.env.DB_PASS || !process.env.DB_NAME) {
-      console.error('Database configuration missing');
-      return NextResponse.json(
-        { 
-          success: true, 
-          data: null,
-          message: 'Database not configured - no active delivery found'
-        },
-        { status: 200 }
-      );
+    if (!isDatabaseConfigured()) {
+      return NextResponse.json({
+        success: true,
+        data: null,
+        message: 'No active delivery found',
+      });
     }
 
-    const { searchParams } = new URL(req.url);
-    const userId = searchParams.get('userId');
-
-    if (!userId) {
-      return NextResponse.json(
-        { success: false, error: 'User ID is required' },
-        { status: 400 }
-      );
-    }
-
-    // Find active order for the user (not completed/cancelled/delivered)
-    const activeOrder = await db
+    const [active] = await db
       .select({
-        order: orders,
-        driver: {
-          id: drivers.id,
-          licenseNumber: drivers.licenseNumber,
-          vehicleType: drivers.vehicleType,
-          vehicleMake: drivers.vehicleMake,
-          vehicleModel: drivers.vehicleModel,
-          vehiclePlateNumber: drivers.vehiclePlateNumber,
-          status: drivers.status,
-        },
-        driverUser: {
-          name: user.name,
-          phone: user.phone,
-        }
+        orderNumber: orders.orderNumber,
+        orderStatus: orders.status,
+        deliveryStatus: orders.deliveryStatus,
+        createdAt: orders.createdAt,
+        eta: orders.deliveryTime,
+        serviceDate: orders.serviceDate,
+        serviceTime: orders.serviceTime,
+        driverId: drivers.id,
+        driverName: user.name,
+        driverPhone: user.phone,
+        vehicleType: drivers.vehicleType,
+        vehicleMake: drivers.vehicleMake,
+        vehicleModel: drivers.vehicleModel,
+        vehiclePlateNumber: drivers.vehiclePlateNumber,
+        driverStatus: drivers.status,
       })
       .from(orders)
       .leftJoin(drivers, eq(orders.assignedDriverId, drivers.id))
       .leftJoin(user, eq(drivers.userId, user.id))
       .where(
         and(
-          eq(orders.userId, userId),
+          eq(orders.userId, auth.user.id),
           notInArray(orders.status, ['delivered', 'cancelled', 'completed'])
         )
       )
-      .orderBy(orders.createdAt)
+      .orderBy(desc(orders.createdAt))
       .limit(1);
 
-    if (activeOrder.length === 0) {
+    if (!active) {
       return NextResponse.json({
         success: true,
         data: null,
-        message: 'No active delivery found'
+        message: 'No active delivery found',
       });
     }
 
-    const orderData = activeOrder[0];
-    
     return NextResponse.json({
       success: true,
       data: {
-        orderNumber: orderData.order.orderNumber,
-        orderStatus: orderData.order.status,
-        deliveryStatus: orderData.order.deliveryStatus,
-        driver: orderData.driver && orderData.driverUser ? {
-          name: orderData.driverUser.name,
-          phone: orderData.driverUser.phone,
-          vehicleType: orderData.driver.vehicleType,
-          vehicleMake: orderData.driver.vehicleMake,
-          vehicleModel: orderData.driver.vehicleModel,
-          vehiclePlateNumber: orderData.driver.vehiclePlateNumber,
-          status: orderData.driver.status,
-        } : null,
-        createdAt: orderData.order.createdAt,
-        eta: orderData.order.deliveryTime,
-        serviceDate: orderData.order.serviceDate,
-        serviceTime: orderData.order.serviceTime,
-      }
-    });
-
-  } catch (error) {
-    console.error('Error fetching active delivery:', error);
-    return NextResponse.json(
-      { 
-        success: false, 
-        error: 'Failed to fetch active delivery data',
-        details: error instanceof Error ? error.message : 'Unknown error'
+        orderNumber: active.orderNumber,
+        orderStatus: active.orderStatus,
+        deliveryStatus: active.deliveryStatus,
+        driver: active.driverId
+          ? {
+              name: active.driverName,
+              phone: active.driverPhone,
+              vehicleType: active.vehicleType,
+              vehicleMake: active.vehicleMake,
+              vehicleModel: active.vehicleModel,
+              vehiclePlateNumber: active.vehiclePlateNumber,
+              status: active.driverStatus,
+            }
+          : null,
+        createdAt: active.createdAt,
+        eta: active.eta,
+        serviceDate: active.serviceDate,
+        serviceTime: active.serviceTime,
       },
-      { status: 500 }
-    );
+    });
+  } catch (error) {
+    return serverError('delivery/active', error, 'Failed to fetch active delivery data');
   }
 }

@@ -1,206 +1,207 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { desc, eq, inArray } from 'drizzle-orm';
 import { db } from '@/lib/db';
 import { orders, orderItems, user, drivers, pickupLocations } from '@/lib/schema';
-import { eq, desc, and } from 'drizzle-orm';
-import { deepParseJSON, safeJsonParse } from '@/utils/jsonUtils';
+import { forbidden, requireUser } from '@/lib/api-auth';
+import { serverError } from '@/lib/api-utils';
+import { deepParseJSON } from '@/utils/jsonUtils';
 
+/** The orders page shows the most recent orders; older history is not loaded. */
+const MAX_ORDERS = 500;
+
+type ItemRow = {
+  id: string;
+  orderId: string;
+  productName: string;
+  quantity: number;
+  price: string;
+  totalPrice: string;
+  sku: string | null;
+  productImage: string | null;
+  addons: unknown;
+};
+
+function formatItem(item: ItemRow) {
+  // Variation data is stored in the addons JSON field (sometimes double-encoded).
+  let selectedAttributes: Record<string, string> | undefined;
+  let variantSku: string | undefined;
+
+  if (item.addons) {
+    try {
+      const addonData: unknown = deepParseJSON(item.addons);
+      if (addonData && typeof addonData === 'object' && !Array.isArray(addonData)) {
+        const data = addonData as { selectedAttributes?: unknown; variantSku?: unknown };
+        if (
+          data.selectedAttributes &&
+          typeof data.selectedAttributes === 'object' &&
+          !Array.isArray(data.selectedAttributes) &&
+          Object.keys(data.selectedAttributes).length > 0
+        ) {
+          selectedAttributes = data.selectedAttributes as Record<string, string>;
+        }
+        if (typeof data.variantSku === 'string' && data.variantSku) {
+          variantSku = data.variantSku;
+        }
+      }
+    } catch {
+      // Unreadable variation data: show the item without it.
+    }
+  }
+
+  return {
+    id: item.id,
+    productName: item.productName,
+    quantity: item.quantity,
+    price: parseFloat(String(item.price)),
+    totalPrice: parseFloat(String(item.totalPrice)),
+    selectedAttributes,
+    variantSku: variantSku || item.sku || undefined,
+    productImage: item.productImage || undefined,
+  };
+}
+
+// GET /api/orders/user/[userId] - the signed-in customer's own order history
 export async function GET(
   req: NextRequest,
   { params }: { params: Promise<{ userId: string }> }
 ) {
+  const auth = await requireUser();
+  if (!auth.ok) return auth.response;
+
+  // The id in the path is kept for the existing clients; it must be the caller's own.
+  const { userId: requestedUserId } = await params;
+  if (requestedUserId !== auth.user.id) return forbidden();
+  const userId = auth.user.id;
+
   try {
-    const { userId } = await params;
-
-    if (!userId) {
-      return NextResponse.json(
-        { success: false, error: 'User ID is required' },
-        { status: 400 }
-      );
-    }
-
-    // Get user orders with order items, pickup locations, and assigned drivers
-    const userOrders = await db
+    // Orders with their pickup location and assigned driver (+ the driver's user) in one query.
+    const orderRows = await db
       .select({
-        order: orders,
-        items: orderItems,
-        pickupLocation: pickupLocations,
-        assignedDriver: drivers
+        id: orders.id,
+        orderNumber: orders.orderNumber,
+        userId: orders.userId,
+        totalAmount: orders.totalAmount,
+        status: orders.status,
+        orderType: orders.orderType,
+        deliveryStatus: orders.deliveryStatus,
+        paymentStatus: orders.paymentStatus,
+        notes: orders.notes,
+        shippingAddress1: orders.shippingAddress1,
+        shippingCity: orders.shippingCity,
+        shippingState: orders.shippingState,
+        shippingPostalCode: orders.shippingPostalCode,
+        deliveryInstructions: orders.deliveryInstructions,
+        deliveryTime: orders.deliveryTime,
+        createdAt: orders.createdAt,
+        pickupId: pickupLocations.id,
+        pickupName: pickupLocations.name,
+        pickupAddress: pickupLocations.address,
+        pickupInstructions: pickupLocations.instructions,
+        driverId: drivers.id,
+        driverUserId: drivers.userId,
+        driverVehicleType: drivers.vehicleType,
+        driverVehiclePlateNumber: drivers.vehiclePlateNumber,
+        driverStatus: drivers.status,
+        driverAccountId: user.id,
+        driverName: user.name,
+        driverPhone: user.phone,
       })
       .from(orders)
-      .leftJoin(orderItems, eq(orders.id, orderItems.orderId))
       .leftJoin(pickupLocations, eq(orders.pickupLocationId, pickupLocations.id))
       .leftJoin(drivers, eq(orders.assignedDriverId, drivers.id))
+      .leftJoin(user, eq(drivers.userId, user.id))
       .where(eq(orders.userId, userId))
-      .orderBy(desc(orders.createdAt));
+      .orderBy(desc(orders.createdAt), desc(orders.id))
+      .limit(MAX_ORDERS);
 
-    // Group orders and items
-    const ordersMap = new Map();
-    
-    userOrders.forEach(row => {
-      const order = row.order;
-      const item = row.items;
-      const pickupLocation = row.pickupLocation;
-      const assignedDriver = row.assignedDriver;
-      
-      if (!ordersMap.has(order.id)) {
-        ordersMap.set(order.id, {
-          ...order,
-          items: [],
-          pickupLocation: pickupLocation,
-          assignedDriver: assignedDriver
-        });
+    // All items of those orders in one query, grouped in memory.
+    const itemsByOrder = new Map<string, ItemRow[]>();
+    if (orderRows.length > 0) {
+      const itemRows = await db
+        .select({
+          id: orderItems.id,
+          orderId: orderItems.orderId,
+          productName: orderItems.productName,
+          quantity: orderItems.quantity,
+          price: orderItems.price,
+          totalPrice: orderItems.totalPrice,
+          sku: orderItems.sku,
+          productImage: orderItems.productImage,
+          addons: orderItems.addons,
+        })
+        .from(orderItems)
+        .where(
+          inArray(
+            orderItems.orderId,
+            orderRows.map((order) => order.id)
+          )
+        );
+
+      for (const item of itemRows) {
+        const list = itemsByOrder.get(item.orderId);
+        if (list) list.push(item);
+        else itemsByOrder.set(item.orderId, [item]);
       }
-      
-      if (item) {
-        ordersMap.get(order.id).items.push(item);
-      }
-    });
+    }
 
-    const ordersArray = Array.from(ordersMap.values());
+    const result = orderRows.map((order) => {
+      const orderType = order.orderType || 'delivery';
 
-    // Get driver assignments for orders that have assigned drivers
-    const ordersWithDrivers = await Promise.all(
-      ordersArray.map(async (order) => {
-        let assignedDriver = null;
-        
-        if (order.assignedDriverId) {
-          try {
-            // Get driver details directly (same approach as admin)
-            const driverData = await db
-              .select({
-                id: drivers.id,
-                userId: drivers.userId, // Add user ID for chat functionality
-                user: {
-                  name: user.name,
-                  phone: user.phone,
-                },
-                driver: {
-                  licenseNumber: drivers.licenseNumber,
-                  vehicleType: drivers.vehicleType,
-                  vehiclePlateNumber: drivers.vehiclePlateNumber,
-                  status: drivers.status,
-                }
-              })
-              .from(drivers)
-              .innerJoin(user, eq(drivers.userId, user.id))
-              .where(eq(drivers.id, order.assignedDriverId))
-              .limit(1);
-
-            if (driverData.length > 0) {
-              const driver = driverData[0];
-              assignedDriver = {
-                id: driver.id,
-                userId: driver.userId, // Include user ID for chat
-                name: driver.user.name || 'Unknown Driver',
-                phone: driver.user.phone || '',
-                vehicleType: driver.driver.vehicleType || 'Vehicle',
-                vehiclePlateNumber: driver.driver.vehiclePlateNumber || '',
-                status: driver.driver.status || 'offline',
-                rating: 4.8 // Default rating - you can add this to driver schema later
-              };
+      // A driver without a user account is treated as "no driver".
+      const assignedDriver =
+        order.driverId && order.driverAccountId
+          ? {
+              id: order.driverId,
+              userId: order.driverUserId, // user id, used to start a chat
+              name: order.driverName || 'Unknown Driver',
+              phone: order.driverPhone || '',
+              vehicleType: order.driverVehicleType || 'Vehicle',
+              vehiclePlateNumber: order.driverVehiclePlateNumber || '',
+              status: order.driverStatus || 'offline',
+              rating: 4.8, // placeholder: drivers have no rating column yet
             }
-          } catch (error) {
-            console.error('Error fetching driver for order:', order.id, error);
-          }
-        }
+          : null;
 
-        // Format the order data
-        return {
-          id: order.id,
-          orderNumber: order.orderNumber,
-          userId: order.userId,
-          items: order.items.map((item: any) => {
-            // Parse stored variation data from addons JSON field
-            let selectedAttributes = {};
-            let variantSku = null;
-            
-            console.log('Processing item:', item.id, 'productName:', item.productName);
-            console.log('Raw addons data:', item.addons);
-            console.log('Addons type:', typeof item.addons);
-            
-            if (item.addons) {
-              try {
-                // Use robust JSON parsing
-                const addonData = deepParseJSON(item.addons);
-                console.log('Parsed addon data:', addonData);
-                
-                if (addonData && typeof addonData === 'object') {
-                  if (addonData.selectedAttributes && typeof addonData.selectedAttributes === 'object') {
-                    selectedAttributes = addonData.selectedAttributes;
-                    console.log('Found selectedAttributes:', selectedAttributes);
-                  }
-                  if (addonData.variantSku) {
-                    variantSku = addonData.variantSku;
-                    console.log('Found variantSku:', variantSku);
-                  }
-                }
-              } catch (error) {
-                console.error('Error parsing variation data for item:', item.id, error);
-                console.error('Raw addons data:', item.addons);
+      return {
+        id: order.id,
+        orderNumber: order.orderNumber,
+        userId: order.userId,
+        items: (itemsByOrder.get(order.id) ?? []).map(formatItem),
+        total: parseFloat(String(order.totalAmount)),
+        status: order.status,
+        orderType,
+        deliveryStatus: order.deliveryStatus,
+        paymentMethod: 'cod', // the schema has no payment method column
+        paymentStatus: order.paymentStatus,
+        orderNotes: order.notes,
+        deliveryAddress:
+          orderType !== 'pickup'
+            ? {
+                street: order.shippingAddress1 || '',
+                city: order.shippingCity || '',
+                state: order.shippingState || '',
+                zipCode: order.shippingPostalCode || '',
+                instructions: order.deliveryInstructions || '',
               }
-            } else {
-              console.log('No addons data found for item:', item.id);
-            }
-
-            const finalItem = {
-              id: item.id,
-              productName: item.productName,
-              quantity: item.quantity,
-              price: parseFloat(item.price.toString()),
-              totalPrice: parseFloat(item.totalPrice.toString()),
-              selectedAttributes: Object.keys(selectedAttributes).length > 0 ? selectedAttributes : undefined,
-              variantSku: variantSku || item.sku || undefined,
-              productImage: item.productImage || undefined
-            };
-            
-            console.log('Final item object:', finalItem);
-            console.log('Has selectedAttributes?', !!finalItem.selectedAttributes);
-            console.log('selectedAttributes count:', finalItem.selectedAttributes ? Object.keys(finalItem.selectedAttributes).length : 0);
-            
-            return finalItem;
-          }),
-          total: parseFloat(order.totalAmount.toString()),
-          status: order.status,
-          orderType: order.orderType || 'delivery',
-          deliveryStatus: order.deliveryStatus, // Include delivery status for button visibility
-          paymentMethod: 'cod', // Default since paymentMethod field doesn't exist in schema
-          paymentStatus: order.paymentStatus,
-          orderNotes: order.notes,
-          deliveryAddress: order.orderType !== 'pickup' ? {
-            street: order.shippingAddress1 || '',
-            city: order.shippingCity || '',
-            state: order.shippingState || '',
-            zipCode: order.shippingPostalCode || '',
-            instructions: order.deliveryInstructions || ''
-          } : undefined,
-          pickupLocation: order.orderType === 'pickup' && order.pickupLocation ? {
-            id: order.pickupLocation.id,
-            name: order.pickupLocation.name,
-            address: order.pickupLocation.address,
-            instructions: order.pickupLocation.instructions || ''
-          } : undefined,
-          createdAt: order.createdAt.toISOString(),
-          eta: order.deliveryTime || null,
-          assignedDriver,
-          loyaltyPointsEarned: 0 // Calculate based on loyalty settings if needed
-        };
-      })
-    );
-
-    return NextResponse.json({
-      success: true,
-      orders: ordersWithDrivers
+            : undefined,
+        pickupLocation:
+          orderType === 'pickup' && order.pickupId
+            ? {
+                id: order.pickupId,
+                name: order.pickupName,
+                address: order.pickupAddress,
+                instructions: order.pickupInstructions || '',
+              }
+            : undefined,
+        createdAt: order.createdAt ? order.createdAt.toISOString() : '',
+        eta: order.deliveryTime || null,
+        assignedDriver,
+        loyaltyPointsEarned: 0,
+      };
     });
 
+    return NextResponse.json({ success: true, orders: result });
   } catch (error) {
-    console.error('Error fetching user orders:', error);
-    return NextResponse.json(
-      { 
-        success: false, 
-        error: 'Failed to fetch orders',
-        details: error instanceof Error ? error.message : 'Unknown error'
-      },
-      { status: 500 }
-    );
+    return serverError('orders/user', error, 'Failed to fetch orders');
   }
 }

@@ -1,8 +1,10 @@
 'use client'
 
 import { useState, useEffect } from 'react';
+import dynamic from 'next/dynamic';
 import { Truck, DollarSign, Gift, Star, User, Mail, Phone, MapPin, Package, Store, Package2 } from 'lucide-react';
-import { useCart } from '@/contexts/CartContext';
+import { useCart, cartItemKey } from '@/contexts/CartContext';
+import { isPhonePlaceholderEmail } from '@/lib/identifiers';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -10,7 +12,20 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { Badge } from '@/components/ui/badge';
-import { GoogleMapsLocationPicker } from '@/components/maps/GoogleMapsLocationPicker';
+
+// The map (and the Google Maps loader) is only needed after "Use Map" is
+// pressed: keep it out of the checkout bundle until then.
+const GoogleMapsLocationPicker = dynamic(
+  () => import('@/components/maps/GoogleMapsLocationPicker').then((module) => module.GoogleMapsLocationPicker),
+  {
+    ssr: false,
+    loading: () => <div className="w-full rounded-lg bg-gray-200 animate-pulse" style={{ height: '350px' }} />,
+  }
+);
+
+// Same tolerance the server uses when it converts amounts to whole cents.
+const EPSILON = 1e-9;
+const toCents = (amount: number): number => Math.round(amount * 100);
 
 interface LoyaltySettings {
   enabled: boolean;
@@ -38,11 +53,6 @@ interface CustomerPoints {
 interface CheckoutData {
   paymentMethod: 'cod';
   orderType: 'delivery' | 'pickup' | 'shipping';
-  customerInfo: {
-    name: string;
-    email: string;
-    phone: string;
-  };
   deliveryAddress?: {
     street: string;
     city: string;
@@ -53,6 +63,8 @@ interface CheckoutData {
     instructions?: string;
   };
   pickupLocationId?: string;
+  contactName?: string;
+  contactPhone?: string;
   orderNotes: string;
   pointsToRedeem?: number;
   pointsDiscountAmount?: number;
@@ -71,6 +83,18 @@ interface DeliveryStatus {
   timestamp: string;
 }
 
+interface CheckoutProfile {
+  name: string;
+  email: string;
+  phone: string;
+  address: string;
+  city: string;
+  state: string;
+  postalCode: string;
+  latitude: number | null;
+  longitude: number | null;
+}
+
 interface CheckoutFormWithDataProps {
   total: number;
   loyaltySettings: LoyaltySettings;
@@ -78,6 +102,12 @@ interface CheckoutFormWithDataProps {
   orderSettings: OrderSettings;
   shippingStatus: ShippingStatus;
   deliveryStatus: DeliveryStatus;
+  /** The customer's contact details and saved address, loaded by the server page. */
+  profile?: CheckoutProfile | null;
+  /** An order is being placed: the form stays visible but cannot be submitted again. */
+  isSubmitting?: boolean;
+  /** Why the last attempt was refused, shown next to the submit button. */
+  submitError?: string;
   onSubmit: (data: CheckoutData) => void;
 }
 
@@ -91,7 +121,7 @@ interface PickupLocation {
   isActive: boolean;
 }
 
-export function CheckoutFormWithData({ total, loyaltySettings, customerPoints, orderSettings, shippingStatus, deliveryStatus, onSubmit }: CheckoutFormWithDataProps) {
+export function CheckoutFormWithData({ total, loyaltySettings, customerPoints, orderSettings, shippingStatus, deliveryStatus, profile = null, isSubmitting = false, submitError = '', onSubmit }: CheckoutFormWithDataProps) {
   const { state } = useCart();
   const [paymentMethod, setPaymentMethod] = useState<'cod'>('cod');
   const [orderType, setOrderType] = useState<'delivery' | 'pickup' | 'shipping'>('pickup');
@@ -108,91 +138,58 @@ export function CheckoutFormWithData({ total, loyaltySettings, customerPoints, o
   const [pickupLocations, setPickupLocations] = useState<PickupLocation[]>([]);
   const [selectedPickupLocationId, setSelectedPickupLocationId] = useState<string>('');
   const [orderNotes, setOrderNotes] = useState('');
-  const [customerInfo, setCustomerInfo] = useState({
-    name: '',
-    email: '',
-    phone: ''
-  });
-  const [address, setAddress] = useState({
-    street: '',
-    city: '',
-    state: '',
-    zipCode: '',
-    latitude: undefined as number | undefined,
-    longitude: undefined as number | undefined,
+  // Name and phone are the contact details for THIS order (saved on the order,
+  // the account is not changed). The e-mail address belongs to the account.
+  const [contactName, setContactName] = useState(profile?.name || '');
+  const [contactPhone, setContactPhone] = useState(profile?.phone || '');
+  const accountEmail = profile?.email && !isPhonePlaceholderEmail(profile.email) ? profile.email : '';
+  const [address, setAddress] = useState(() => ({
+    street: profile?.address || '',
+    city: profile?.city || '',
+    state: profile?.state || '',
+    zipCode: profile?.postalCode || '',
+    latitude: profile?.latitude ?? undefined,
+    longitude: profile?.longitude ?? undefined,
     instructions: ''
-  });
-  const [loading, setLoading] = useState(true);
+  }));
   const [showLocationPicker, setShowLocationPicker] = useState(false);
 
-  // Loyalty points state
-  const [pointsToRedeem, setPointsToRedeem] = useState(0);
-  const [pointsDiscountAmount, setPointsDiscountAmount] = useState(0);
+  // Loyalty points state: what the customer asked for. The points actually
+  // redeemed and the discount are derived from it below, so they follow the
+  // cart when prices change.
+  const [requestedPoints, setRequestedPoints] = useState(0);
   const [useAllPoints, setUseAllPoints] = useState(false);
-  
-  // Order validation state
-  const [orderValidationError, setOrderValidationError] = useState<string>('');
 
   // Fetch pickup locations when pickup is selected
   useEffect(() => {
+    if (orderType !== 'pickup') return;
+
+    let cancelled = false;
+
     const fetchPickupLocations = async () => {
-      if (orderType !== 'pickup') return;
-      
       try {
         const response = await fetch('/api/pickup-locations');
-        if (response.ok) {
-          const result = await response.json();
-          if (result.success) {
-            setPickupLocations(result.data);
-            // Auto-select first location if available
-            if (result.data.length > 0 && !selectedPickupLocationId) {
-              setSelectedPickupLocationId(result.data[0].id);
-            }
-          }
-        }
+        if (!response.ok) return;
+        const result = await response.json();
+        if (cancelled || !result.success || !Array.isArray(result.data)) return;
+
+        const locations: PickupLocation[] = result.data;
+        setPickupLocations(locations);
+        // Auto-select first location if nothing (still available) is selected
+        setSelectedPickupLocationId((previous) =>
+          previous && locations.some((location) => location.id === previous) ? previous : locations[0]?.id || ''
+        );
       } catch (error) {
         console.error('Error fetching pickup locations:', error);
       }
     };
 
     fetchPickupLocations();
-  }, [orderType, selectedPickupLocationId]);
 
-  // Fetch user data on component mount
-  useEffect(() => {
-    const fetchUserData = async () => {
-      try {
-        const response = await fetch('/api/settings/user');
-        if (response.ok) {
-          const userData = await response.json();
-          
-          // Auto-fill customer info
-          setCustomerInfo({
-            name: userData.name || '',
-            email: userData.email || '',
-            phone: userData.phone || ''
-          });
-          
-          // Auto-fill address if available
-          setAddress({
-            street: userData.address || '',
-            city: userData.city || '',
-            state: userData.state || '',
-            zipCode: userData.postalCode || '', // Auto-fill from postalCode
-            latitude: userData.latitude ? parseFloat(userData.latitude) : undefined,
-            longitude: userData.longitude ? parseFloat(userData.longitude) : undefined,
-            instructions: ''
-          });
-        }
-      } catch (error) {
-        console.error('Error fetching user data:', error);
-      } finally {
-        setLoading(false);
-      }
+    return () => {
+      cancelled = true;
     };
-
-    fetchUserData();
-  }, []);
+  }, [orderType]);
 
   // Handle location selection from Google Maps
   const handleLocationSelect = (location: { address: string; latitude: number; longitude: number }) => {
@@ -214,70 +211,96 @@ export function CheckoutFormWithData({ total, loyaltySettings, customerPoints, o
       street = location.address;
     }
 
-    setAddress({
-      ...address,
+    setAddress((previous) => ({
+      ...previous,
       street,
       city,
       state,
       zipCode,
       latitude: location.latitude,
       longitude: location.longitude
-    });
+    }));
   };
 
+  // --- Amounts -------------------------------------------------------------
+  // All comparisons are done in whole cents, with the same rules the server
+  // applies when it prices the order (see lib/order-service.ts). What is shown
+  // here is a preview: the server calculates the binding amounts itself.
+  const subtotal = total; // No tax applied
+  const subtotalCents = toCents(subtotal);
+
+  const meetsLoyaltyMinimumOrder = subtotalCents >= toCents(loyaltySettings.minimumOrder);
+
   // Calculate points that will be earned from this order
-  const pointsToEarn = loyaltySettings.enabled 
-    ? Math.floor((loyaltySettings.earningBasis === 'total' ? total : total) * loyaltySettings.earningRate)
+  const pointsToEarn = loyaltySettings.enabled && meetsLoyaltyMinimumOrder
+    ? Math.floor((subtotalCents / 100) * loyaltySettings.earningRate + EPSILON)
     : 0;
 
+  // The discount is capped at a percentage of the subtotal
+  const redemptionPercent = Math.min(Math.max(loyaltySettings.maxRedemptionPercent, 0), 100);
+  const maxDiscountCents = Math.floor((subtotalCents * redemptionPercent) / 100 + EPSILON);
+  const maxPointsForOrder = loyaltySettings.redemptionValue > 0
+    ? Math.floor(maxDiscountCents / 100 / loyaltySettings.redemptionValue + EPSILON)
+    : 0;
+  const maxRedeemablePoints = Math.max(0, Math.min(customerPoints.availablePoints, maxPointsForOrder));
+
+  const hasEnoughPoints = customerPoints.availablePoints >= loyaltySettings.redemptionMinimum;
+  const canUsePoints = loyaltySettings.enabled &&
+                       hasEnoughPoints &&
+                       meetsLoyaltyMinimumOrder &&
+                       maxRedeemablePoints > 0 &&
+                       maxRedeemablePoints >= loyaltySettings.redemptionMinimum;
+
+  const enteredPoints = canUsePoints ? Math.min(Math.max(requestedPoints, 0), maxRedeemablePoints) : 0;
+  // Fewer points than the programme minimum cannot be redeemed
+  const pointsBelowMinimum = enteredPoints > 0 && enteredPoints < loyaltySettings.redemptionMinimum;
+  const pointsToRedeem = pointsBelowMinimum ? 0 : enteredPoints;
+  const pointsDiscountCents = Math.min(
+    Math.round(pointsToRedeem * loyaltySettings.redemptionValue * 100),
+    maxDiscountCents,
+    subtotalCents
+  );
+  const pointsDiscountAmount = pointsDiscountCents / 100;
+
   // Points redemption functions
-  const handlePointsRedemption = (pointsToRedeem: number) => {
-    if (pointsToRedeem < 0) pointsToRedeem = 0;
-    if (pointsToRedeem > customerPoints.availablePoints) {
-      pointsToRedeem = customerPoints.availablePoints;
-    }
-
-    // Calculate discount amount based on points
-    const discountAmount = pointsToRedeem * loyaltySettings.redemptionValue;
-    
-    // Calculate subtotal (total - tax)
-    const subtotal = total; // No tax applied
-    const maxAllowedDiscount = subtotal * (loyaltySettings.maxRedemptionPercent / 100);
-    
-    const finalDiscountAmount = Math.min(discountAmount, maxAllowedDiscount);
-    const finalPointsToRedeem = Math.floor(finalDiscountAmount / loyaltySettings.redemptionValue);
-
-    setPointsToRedeem(finalPointsToRedeem);
-    setPointsDiscountAmount(finalDiscountAmount);
+  const handlePointsRedemption = (points: number) => {
+    const wholePoints = Number.isFinite(points) ? Math.trunc(points) : 0;
+    setRequestedPoints(Math.min(Math.max(wholePoints, 0), maxRedeemablePoints));
     setUseAllPoints(false);
   };
 
   const handleUseAllPoints = () => {
     if (useAllPoints) {
-      setPointsToRedeem(0);
-      setPointsDiscountAmount(0);
+      setRequestedPoints(0);
       setUseAllPoints(false);
     } else {
-      const maxPointsBasedOnPercent = Math.floor((total * loyaltySettings.maxRedemptionPercent / 100) / loyaltySettings.redemptionValue);
-      const pointsToUse = Math.min(customerPoints.availablePoints, maxPointsBasedOnPercent);
-      
-      if (pointsToUse >= loyaltySettings.redemptionMinimum) {
-        setPointsToRedeem(pointsToUse);
-        setPointsDiscountAmount(pointsToUse * loyaltySettings.redemptionValue);
-        setUseAllPoints(true);
-      }
+      setRequestedPoints(maxRedeemablePoints);
+      setUseAllPoints(true);
     }
   };
 
+  // Calculate fees based on order type - only one fee applies
+  const deliveryFee = orderType === 'delivery' ? orderSettings.deliveryFee : 0;
+  const shippingFee = orderType === 'shipping' ? orderSettings.shippingFee : 0;
+  const finalTotal = (subtotalCents + toCents(deliveryFee) + toCents(shippingFee) - pointsDiscountCents) / 100;
+
+  // Validate minimum order value - only for delivery orders
+  const minimumOrderCents = toCents(orderSettings.minimumOrderValue);
+  const meetsMinimumOrder = orderType !== 'delivery' || subtotalCents >= minimumOrderCents;
+
+  const canSubmit = meetsMinimumOrder && !pointsBelowMinimum && !isSubmitting;
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    
+    if (!canSubmit) return;
+
     const checkoutData: CheckoutData = {
       paymentMethod,
       orderType,
-      customerInfo,
       deliveryAddress: (orderType === 'delivery' || orderType === 'shipping') ? address : undefined,
       pickupLocationId: orderType === 'pickup' ? selectedPickupLocationId : undefined,
+      contactName: contactName.trim(),
+      contactPhone: contactPhone.trim(),
       orderNotes,
       pointsToRedeem,
       pointsDiscountAmount,
@@ -286,32 +309,6 @@ export function CheckoutFormWithData({ total, loyaltySettings, customerPoints, o
 
     onSubmit(checkoutData);
   };
-
-  // Calculate fees based on order type - only one fee applies
-  const deliveryFee = orderType === 'delivery' ? orderSettings.deliveryFee : 0;
-  const shippingFee = orderType === 'shipping' ? orderSettings.shippingFee : 0;
-  const subtotal = total;
-  const totalWithFees = subtotal + deliveryFee + shippingFee;
-  const finalTotal = totalWithFees - pointsDiscountAmount;
-  
-  // Validate minimum order value - only for delivery orders
-  const meetsMinimumOrder = orderType !== 'delivery' || subtotal >= orderSettings.minimumOrderValue;
-  
-  const canUsePoints = loyaltySettings.enabled && 
-                       customerPoints.availablePoints >= loyaltySettings.redemptionMinimum &&
-                       total >= loyaltySettings.minimumOrder;
-
-  if (loading) {
-    return (
-      <div className="space-y-6">
-        <div className="animate-pulse space-y-6">
-          <div className="h-32 bg-gray-200 rounded-lg"></div>
-          <div className="h-48 bg-gray-200 rounded-lg"></div>
-          <div className="h-64 bg-gray-200 rounded-lg"></div>
-        </div>
-      </div>
-    );
-  }
 
   return (
     <form onSubmit={handleSubmit} className="space-y-6">
@@ -325,10 +322,12 @@ export function CheckoutFormWithData({ total, loyaltySettings, customerPoints, o
         </CardHeader>
         <CardContent className="space-y-3">
           {state.items.map((item) => (
-            <div key={item.product.id} className="flex gap-3 p-3 bg-muted/50 rounded-lg">
+            <div key={cartItemKey(item)} className="flex gap-3 p-3 bg-muted/50 rounded-lg">
               <img
                 src={item.product.image}
                 alt={item.product.name}
+                loading="lazy"
+                decoding="async"
                 className="w-12 h-12 object-cover rounded"
               />
               <div className="flex-1 min-w-0">
@@ -390,7 +389,7 @@ export function CheckoutFormWithData({ total, loyaltySettings, customerPoints, o
               <div className="bg-green-50 border border-green-200 rounded-lg p-3">
                 <div className="flex items-center gap-2 text-green-700">
                   <Gift className="h-4 w-4" />
-                  <span className="font-medium">You'll earn {pointsToEarn} points from this order!</span>
+                  <span className="font-medium">You&apos;ll earn {pointsToEarn} points from this order!</span>
                 </div>
                 <p className="text-sm text-green-600 mt-1">
                   Points will be available when your order is completed (${(pointsToEarn * loyaltySettings.redemptionValue).toFixed(2)} reward value)
@@ -407,8 +406,8 @@ export function CheckoutFormWithData({ total, loyaltySettings, customerPoints, o
                     id="pointsToRedeem"
                     type="number"
                     min="0"
-                    max={customerPoints.availablePoints}
-                    value={pointsToRedeem}
+                    max={maxRedeemablePoints}
+                    value={enteredPoints}
                     onChange={(e) => handlePointsRedemption(parseInt(e.target.value) || 0)}
                     placeholder="0"
                   />
@@ -423,20 +422,29 @@ export function CheckoutFormWithData({ total, loyaltySettings, customerPoints, o
                 </div>
                 {pointsToRedeem > 0 && (
                   <p className="text-sm text-green-600">
-                    💰 You'll save ${pointsDiscountAmount.toFixed(2)} with {pointsToRedeem} points
+                    💰 You&apos;ll save ${pointsDiscountAmount.toFixed(2)} with {pointsToRedeem} points
+                  </p>
+                )}
+                {pointsBelowMinimum && (
+                  <p className="text-sm text-red-600">
+                    Enter at least {loyaltySettings.redemptionMinimum} points to redeem, or 0 to keep your points.
                   </p>
                 )}
                 <p className="text-xs text-muted-foreground">
-                  Max {loyaltySettings.maxRedemptionPercent}% of order value (${(total * loyaltySettings.maxRedemptionPercent / 100).toFixed(2)})
+                  Max {loyaltySettings.maxRedemptionPercent}% of order value (${(maxDiscountCents / 100).toFixed(2)}): up to {maxRedeemablePoints} points on this order
                 </p>
               </div>
             )}
 
             {!canUsePoints && customerPoints.availablePoints > 0 && (
               <div className="text-sm text-muted-foreground">
-                {customerPoints.availablePoints < loyaltySettings.redemptionMinimum 
+                {!hasEnoughPoints
                   ? `Need ${loyaltySettings.redemptionMinimum} points minimum to redeem`
-                  : `Minimum order of $${loyaltySettings.minimumOrder} required for points redemption`
+                  : !meetsLoyaltyMinimumOrder
+                  ? `Minimum order of $${loyaltySettings.minimumOrder.toFixed(2)} required for points redemption`
+                  : maxPointsForOrder <= 0
+                  ? 'Points cannot be redeemed on this order'
+                  : `At most ${maxPointsForOrder} points can be used on this order, and the minimum redemption is ${loyaltySettings.redemptionMinimum} points. Add more items to redeem points.`
                 }
               </div>
             )}
@@ -587,29 +595,28 @@ export function CheckoutFormWithData({ total, loyaltySettings, customerPoints, o
             <Input
               id="name"
               required
-              value={customerInfo.name}
-              className="bg-gray-100 cursor-not-allowed"
-              readOnly
-              onChange={(e) => setCustomerInfo({ ...customerInfo, name: e.target.value })}
+              maxLength={200}
+              autoComplete="name"
+              value={contactName}
+              onChange={(e) => setContactName(e.target.value)}
               placeholder="John Doe"
             />
           </div>
-          <div>
-            <Label htmlFor="email">Email Address *</Label>
-            <div className="relative">
-              <Mail className="absolute left-3 top-3 h-4 w-4 text-muted-foreground" />
-              <Input
-                id="email"
-                type="email"
-                required
-                className="pl-10 bg-gray-100 cursor-not-allowed"
-                value={customerInfo.email}
-                readOnly
-                onChange={(e) => setCustomerInfo({ ...customerInfo, email: e.target.value })}
-                placeholder="john@example.com"
-              />
+          {accountEmail && (
+            <div>
+              <Label htmlFor="email">Email Address</Label>
+              <div className="relative">
+                <Mail className="absolute left-3 top-3 h-4 w-4 text-muted-foreground" />
+                <Input
+                  id="email"
+                  type="email"
+                  className="pl-10 bg-gray-100 cursor-not-allowed"
+                  value={accountEmail}
+                  readOnly
+                />
+              </div>
             </div>
-          </div>
+          )}
           <div>
             <Label htmlFor="phone">Phone Number *</Label>
             <div className="relative">
@@ -618,10 +625,14 @@ export function CheckoutFormWithData({ total, loyaltySettings, customerPoints, o
                 id="phone"
                 type="tel"
                 required
-                className="pl-10 bg-gray-100 cursor-not-allowed"
-                value={customerInfo.phone}
-                readOnly
-                onChange={(e) => setCustomerInfo({ ...customerInfo, phone: e.target.value })}
+                minLength={5}
+                maxLength={20}
+                pattern="[+0-9\(\)\-\s.]{5,20}"
+                title="Digits, spaces and + ( ) - . only"
+                autoComplete="tel"
+                className="pl-10"
+                value={contactPhone}
+                onChange={(e) => setContactPhone(e.target.value)}
                 placeholder="+1 (555) 123-4567"
               />
             </div>
@@ -696,7 +707,7 @@ export function CheckoutFormWithData({ total, loyaltySettings, customerPoints, o
                   id="street"
                   required
                   value={address.street}
-                  onChange={(e) => setAddress({ ...address, street: e.target.value })}
+                  onChange={(e) => setAddress((previous) => ({ ...previous, street: e.target.value }))}
                   placeholder="123 Main St"
                 />
               </div>
@@ -706,7 +717,7 @@ export function CheckoutFormWithData({ total, loyaltySettings, customerPoints, o
                   <Input
                     id="city"
                     value={address.city}
-                    onChange={(e) => setAddress({ ...address, city: e.target.value })}
+                    onChange={(e) => setAddress((previous) => ({ ...previous, city: e.target.value }))}
                     placeholder="New York"
                   />
                 </div>
@@ -715,7 +726,7 @@ export function CheckoutFormWithData({ total, loyaltySettings, customerPoints, o
                   <Input
                     id="state"
                     value={address.state}
-                    onChange={(e) => setAddress({ ...address, state: e.target.value })}
+                    onChange={(e) => setAddress((previous) => ({ ...previous, state: e.target.value }))}
                     placeholder="NY"
                   />
                 </div>
@@ -725,7 +736,7 @@ export function CheckoutFormWithData({ total, loyaltySettings, customerPoints, o
                 <Input
                   id="zipCode"
                   value={address.zipCode}
-                  onChange={(e) => setAddress({ ...address, zipCode: e.target.value })}
+                  onChange={(e) => setAddress((previous) => ({ ...previous, zipCode: e.target.value }))}
                   placeholder="10001"
                 />
               </div>
@@ -736,7 +747,7 @@ export function CheckoutFormWithData({ total, loyaltySettings, customerPoints, o
             <Textarea
               id="instructions"
               value={address.instructions}
-              onChange={(e) => setAddress({ ...address, instructions: e.target.value })}
+              onChange={(e) => setAddress((previous) => ({ ...previous, instructions: e.target.value }))}
               placeholder="Leave at door, ring bell, etc."
             />
           </div>
@@ -820,21 +831,32 @@ export function CheckoutFormWithData({ total, loyaltySettings, customerPoints, o
                 Minimum order value for delivery: ${orderSettings.minimumOrderValue.toFixed(2)}
               </p>
               <p className="text-red-600 text-xs mt-1">
-                Add ${(orderSettings.minimumOrderValue - subtotal).toFixed(2)} more to proceed
+                Add ${((minimumOrderCents - subtotalCents) / 100).toFixed(2)} more to proceed
               </p>
             </div>
           )}
         </CardContent>
       </Card>
 
+      {/* Why the last attempt was refused */}
+      {submitError && !isSubmitting && (
+        <div className="bg-red-50 border border-red-200 rounded-lg p-3" role="alert">
+          <p className="text-red-700 text-sm font-medium">{submitError}</p>
+        </div>
+      )}
+
       {/* Submit Button */}
       <Button 
         type="submit" 
         className="w-full" 
         size="lg"
-        disabled={!meetsMinimumOrder}
+        disabled={!canSubmit}
       >
-        {meetsMinimumOrder ? (
+        {isSubmitting ? (
+          'Processing your order...'
+        ) : pointsBelowMinimum ? (
+          `Minimum redemption: ${loyaltySettings.redemptionMinimum} points`
+        ) : meetsMinimumOrder ? (
           <>
             Place Order - ${finalTotal.toFixed(2)}
             {pointsToEarn > 0 && (

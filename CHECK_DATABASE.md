@@ -72,7 +72,7 @@ If there's a BEFORE INSERT or BEFORE UPDATE trigger modifying order_type, you'll
 If the database schema is out of sync, generate and run a migration:
 
 ```bash
-cd /Users/musaver/Desktop/distro-demo/frontend
+cd path/to/this/project
 npx drizzle-kit push:mysql
 ```
 

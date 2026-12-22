@@ -2,33 +2,56 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useSearchParams, useRouter } from 'next/navigation';
-import DailyIframe from '@daily-co/daily-js';
+import type { DailyCall } from '@daily-co/daily-js';
 import { Button } from '@/components/ui/button';
 import { Phone, PhoneOff, Mic, MicOff } from 'lucide-react';
 
 type CreateRoomResponse = { url: string; token: string; roomName?: string };
 
-async function postJson<T>(url: string, body: unknown): Promise<T> {
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(text || `Request failed: ${res.status}`);
-  }
-  return res.json() as Promise<T>;
+type CallDetails = {
+  id: string;
+  conversationId: string;
+  status: string | null;
+  role: 'caller' | 'receiver';
+  isSupport: boolean;
+  peerName: string | null;
+};
+
+type TrackEvent = {
+  participant?: { local?: boolean; session_id?: string } | null;
+  track?: MediaStreamTrack | null;
+};
+
+/** Record ids as the API accepts them; anything else in the URL is ignored. */
+const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+/** The other side is rung for one minute (support calls are picked up from a queue and are not cut off). */
+const RING_TIMEOUT_MS = 60_000;
+const MAX_CALL_SECONDS = 4 * 60 * 60;
+
+function readId(value: string | null) {
+  return value && ID_PATTERN.test(value) ? value : '';
 }
 
-async function patchCallStatus(callId: string, status: string, duration?: number) {
+/** The `error` text of an API response, never the raw body. */
+async function readError(res: Response, fallback: string) {
   try {
-    await fetch(`/api/chat/calls/${callId}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ status, ...(duration != null && { duration }) }),
-    });
-  } catch {}
+    const data: unknown = await res.json();
+    const message = (data as { error?: unknown } | null)?.error;
+    return typeof message === 'string' && message ? message : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function patchCallStatus(callId: string, status: 'ended' | 'missed', duration?: number) {
+  const seconds = duration == null ? undefined : Math.min(Math.max(Math.round(duration), 0), MAX_CALL_SECONDS);
+  // keepalive: the request also goes out while the page is being left.
+  return fetch(`/api/chat/calls/${encodeURIComponent(callId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ status, ...(seconds != null && { duration: seconds }) }),
+    keepalive: true,
+  }).catch(() => undefined);
 }
 
 function formatDuration(seconds: number) {
@@ -42,7 +65,7 @@ function isTransientError(msg: string): boolean {
   return ['transport', 'disconnected', 'ice', 'network', 'not-found'].some((p) => l.includes(p));
 }
 
-function attachRemoteAudio(ev: any) {
+function attachRemoteAudio(ev: TrackEvent) {
   if (!ev?.participant || ev.participant.local) return;
   if (!ev.track || ev.track.kind !== 'audio') return;
   const id = `daily-audio-${ev.participant.session_id}`;
@@ -57,7 +80,7 @@ function attachRemoteAudio(ev: any) {
   el.play().catch(() => {});
 }
 
-function detachRemoteAudio(ev: any) {
+function detachRemoteAudio(ev: TrackEvent) {
   if (!ev?.participant) return;
   const el = document.getElementById(`daily-audio-${ev.participant.session_id}`);
   if (el) el.remove();
@@ -70,75 +93,121 @@ function cleanupAllAudioEls() {
 export default function VoiceClient() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const conversationId = searchParams.get('conversationId') || '';
-  const callId = searchParams.get('callId') || '';
-  const label = searchParams.get('label') || 'Voice call';
+  const conversationId = readId(searchParams.get('conversationId'));
+  const callId = readId(searchParams.get('callId'));
 
-  const callObjectRef = useRef<ReturnType<typeof DailyIframe.createCallObject> | null>(null);
+  const callObjectRef = useRef<DailyCall | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const ringTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const joinStartRef = useRef<number>(0);
-  const autoJoinedRef = useRef(false);
+  const answeredAtRef = useRef<number>(0);
+  const startedRef = useRef(false);
+  const busyRef = useRef(false);
+  const unmountedRef = useRef(false);
+  /** True while this page holds a call the server still considers ringing / answered. */
+  const liveRef = useRef(false);
 
-  const [status, setStatus] = useState<'idle' | 'joining' | 'joined' | 'leaving'>('idle');
+  const [status, setStatus] = useState<'checking' | 'idle' | 'joining' | 'joined' | 'leaving'>('checking');
   const [error, setError] = useState<string | null>(null);
+  const [label, setLabel] = useState('Voice call');
+  const [canRejoin, setCanRejoin] = useState(false);
   const [muted, setMuted] = useState(false);
   const [duration, setDuration] = useState(0);
   const [participantCount, setParticipantCount] = useState(0);
   const [networkState, setNetworkState] = useState<'connected' | 'interrupted'>('connected');
 
-  const stopTimer = useCallback(() => {
+  const stopTimers = useCallback(() => {
     if (timerRef.current) { clearInterval(timerRef.current); timerRef.current = null; }
+    if (ringTimeoutRef.current) { clearTimeout(ringTimeoutRef.current); ringTimeoutRef.current = null; }
   }, []);
-
-  const startTimer = useCallback(() => {
-    stopTimer();
-    setDuration(0);
-    joinStartRef.current = Date.now();
-    timerRef.current = setInterval(() => setDuration((d) => d + 1), 1000);
-  }, [stopTimer]);
 
   const destroyCallObject = useCallback(async () => {
+    stopTimers();
     const co = callObjectRef.current;
-    if (!co) return;
-    try { await co.leave().catch(() => {}); } finally {
-      try { co.destroy(); } catch {}
-      callObjectRef.current = null;
+    callObjectRef.current = null;
+    if (co) {
+      try { await co.leave().catch(() => {}); } finally {
+        try { co.destroy(); } catch {}
+      }
     }
     cleanupAllAudioEls();
-    stopTimer();
-  }, [stopTimer]);
+  }, [stopTimers]);
 
-  const updateParticipants = useCallback(() => {
-    const co = callObjectRef.current;
-    if (!co) return;
-    setParticipantCount(Object.keys(co.participants()).length);
-  }, []);
+  /** Seconds both sides were connected (0 while the call was only ringing). */
+  const talkSeconds = useCallback(
+    () => (answeredAtRef.current ? Math.round((Date.now() - answeredAtRef.current) / 1000) : 0),
+    []
+  );
 
-  const join = useCallback(async () => {
-    if (!conversationId) { setError('Missing conversationId.'); return; }
-    if (callObjectRef.current) return;
+  /** Tell the server the call is over (once). */
+  const finishCall = useCallback(
+    (outcome: 'ended' | 'missed') => {
+      if (!callId || !liveRef.current) return;
+      liveRef.current = false;
+      patchCallStatus(callId, outcome, outcome === 'ended' ? talkSeconds() : undefined);
+    },
+    [callId, talkSeconds]
+  );
+
+  const join = useCallback(async (isSupport: boolean) => {
+    if (!conversationId || !callId || busyRef.current || callObjectRef.current) return;
+    busyRef.current = true;
+    liveRef.current = true;
 
     setError(null);
+    setCanRejoin(false);
     setStatus('joining');
 
     try {
-      const { url, token } = await postJson<CreateRoomResponse>('/api/create-room', { conversationId });
+      const res = await fetch('/api/create-room', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ conversationId }),
+      });
+      if (!res.ok) throw new Error(await readError(res, 'Failed to join call'));
+      const { url, token } = (await res.json()) as CreateRoomResponse;
+
+      // The call SDK is only downloaded when a call is actually joined.
+      const { default: DailyIframe } = await import('@daily-co/daily-js');
+      if (unmountedRef.current) return;
 
       const callObject = DailyIframe.createCallObject();
+      callObjectRef.current = callObject;
+
+      const updateParticipants = () => {
+        const count = Object.keys(callObject.participants()).length;
+        setParticipantCount(count);
+        return count;
+      };
 
       callObject.on('track-started', attachRemoteAudio);
       callObject.on('track-stopped', detachRemoteAudio);
 
       callObject.on('joined-meeting', () => {
         setStatus('joined');
-        startTimer();
-        updateParticipants();
-        if (callId) patchCallStatus(callId, 'answered');
+        setDuration(0);
+        joinStartRef.current = Date.now();
+        if (timerRef.current) clearInterval(timerRef.current);
+        timerRef.current = setInterval(() => setDuration((d) => d + 1), 1000);
+
+        if (updateParticipants() > 1) {
+          answeredAtRef.current = Date.now();
+        } else if (!isSupport) {
+          // Nobody picked up: stop ringing instead of waiting forever.
+          ringTimeoutRef.current = setTimeout(() => {
+            if (callObjectRef.current !== callObject || answeredAtRef.current) return;
+            finishCall('missed');
+            destroyCallObject().then(() => {
+              setError('No answer');
+              setStatus('idle');
+            });
+          }, RING_TIMEOUT_MS);
+        }
       });
 
       callObject.on('left-meeting', () => {
         setStatus('idle');
-        stopTimer();
+        stopTimers();
         setParticipantCount(0);
         cleanupAllAudioEls();
       });
@@ -146,48 +215,49 @@ export default function VoiceClient() {
       callObject.on('participant-joined', () => {
         updateParticipants();
         setNetworkState('connected');
+        if (!answeredAtRef.current) answeredAtRef.current = Date.now();
+        if (ringTimeoutRef.current) { clearTimeout(ringTimeoutRef.current); ringTimeoutRef.current = null; }
       });
 
       callObject.on('participant-left', () => {
-        updateParticipants();
-        const remaining = Object.keys(callObject.participants());
-        if (remaining.length <= 1) {
-          const elapsed = joinStartRef.current ? Math.round((Date.now() - joinStartRef.current) / 1000) : 0;
-          if (callId) patchCallStatus(callId, 'ended', elapsed);
+        if (updateParticipants() <= 1) {
+          finishCall('ended');
           destroyCallObject().then(() => setStatus('idle'));
         }
       });
 
-      callObject.on('network-connection', (ev: any) => {
-        if (ev?.action === 'connected') setNetworkState('connected');
-        else if (ev?.action === 'interrupted') setNetworkState('interrupted');
+      callObject.on('network-connection', (ev) => {
+        if (ev?.event === 'connected') setNetworkState('connected');
+        else if (ev?.event === 'interrupted') setNetworkState('interrupted');
       });
 
-      callObject.on('error', (e: any) => {
-        const msg = e?.errorMsg || e?.message || '';
+      callObject.on('error', (e) => {
+        const msg = e?.errorMsg || '';
         if (isTransientError(msg)) return;
         setError(msg || 'Call error');
       });
 
-      callObjectRef.current = callObject;
       await callObject.join({ url, token, startVideoOff: true, startAudioOff: false });
       callObject.setLocalVideo(false);
-    } catch (e: any) {
-      setError(e?.message || 'Failed to join call');
-      setStatus('idle');
+    } catch (e) {
+      if (!unmountedRef.current) {
+        setError(e instanceof Error && e.message ? e.message : 'Failed to join call');
+        setStatus('idle');
+      }
       await destroyCallObject();
+    } finally {
+      busyRef.current = false;
     }
-  }, [conversationId, callId, destroyCallObject, startTimer, stopTimer, updateParticipants]);
+  }, [conversationId, callId, destroyCallObject, finishCall, stopTimers]);
 
   const leave = useCallback(async () => {
+    finishCall('ended');
     if (!callObjectRef.current) return;
     setStatus('leaving');
     setError(null);
-    const elapsed = joinStartRef.current ? Math.round((Date.now() - joinStartRef.current) / 1000) : 0;
-    if (callId) patchCallStatus(callId, 'ended', elapsed);
     await destroyCallObject();
     setStatus('idle');
-  }, [callId, destroyCallObject]);
+  }, [destroyCallObject, finishCall]);
 
   const toggleMute = useCallback(() => {
     const co = callObjectRef.current;
@@ -197,22 +267,67 @@ export default function VoiceClient() {
     setMuted(next);
   }, [muted]);
 
+  const [supportCall, setSupportCall] = useState(false);
+
+  // The ids in the URL are not proof of anything: ask the server whose call
+  // this is. The microphone is only opened automatically for a call this user
+  // has just placed and that is still ringing.
   useEffect(() => {
-    if (conversationId && callId && !autoJoinedRef.current) {
-      autoJoinedRef.current = true;
-      join();
+    if (startedRef.current) return;
+    startedRef.current = true;
+
+    if (!conversationId || !callId) {
+      setError('This call link is not valid.');
+      setStatus('idle');
+      return;
     }
+
+    (async () => {
+      try {
+        const res = await fetch(`/api/chat/calls/${encodeURIComponent(callId)}`);
+        if (!res.ok) throw new Error('unavailable');
+        const call = (await res.json()) as CallDetails;
+        if (unmountedRef.current) return;
+
+        if (call.conversationId !== conversationId) throw new Error('unavailable');
+
+        setLabel(call.isSupport ? 'Support Team' : call.peerName || 'Voice call');
+        setSupportCall(call.isSupport === true);
+
+        const ringing = call.status === 'ringing' || call.status === 'initiated';
+        if (call.role === 'caller' && ringing) {
+          await join(call.isSupport === true);
+        } else if (call.status === 'answered') {
+          // A call that is already running is only re-joined after an explicit tap.
+          setCanRejoin(true);
+          setStatus('idle');
+        } else {
+          setStatus('idle');
+        }
+      } catch {
+        if (unmountedRef.current) return;
+        setError('This call is no longer available.');
+        setStatus('idle');
+      }
+    })();
   }, [conversationId, callId, join]);
 
   useEffect(() => {
-    return () => { destroyCallObject(); };
-  }, [destroyCallObject]);
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      // Leaving the page hangs up (also while the call is still being set up).
+      finishCall('ended');
+      destroyCallObject();
+    };
+  }, [destroyCallObject, finishCall]);
 
   const isActive = status === 'joined';
   const waitingForUser = isActive && participantCount <= 1;
 
   function statusText() {
-    if (status === 'idle') return 'Call ended';
+    if (status === 'checking') return 'Connecting…';
+    if (status === 'idle') return canRejoin ? 'Call in progress' : 'Call ended';
     if (status === 'joining') return 'Connecting…';
     if (status === 'leaving') return 'Ending call…';
     if (waitingForUser) return 'Ringing… waiting for answer';
@@ -229,7 +344,7 @@ export default function VoiceClient() {
 
         <div className="flex w-full flex-col items-center gap-6 rounded-2xl border bg-card p-8 shadow-sm">
           <div className={`flex h-20 w-20 items-center justify-center rounded-full text-white text-2xl font-bold ${
-            isActive && !waitingForUser ? 'bg-green-500 animate-pulse' : status === 'joining' || waitingForUser ? 'bg-yellow-500 animate-pulse' : 'bg-gray-400'
+            isActive && !waitingForUser ? 'bg-green-500 animate-pulse' : status === 'joining' || status === 'checking' || waitingForUser ? 'bg-yellow-500 animate-pulse' : 'bg-gray-400'
           }`}>
             <Phone className="h-8 w-8" />
           </div>
@@ -256,6 +371,9 @@ export default function VoiceClient() {
               <Button variant="destructive" size="lg" className="h-14 w-14 rounded-full p-0" onClick={leave} disabled={status === 'leaving'} title="End call">
                 <PhoneOff className="h-6 w-6" />
               </Button>
+            )}
+            {status === 'idle' && canRejoin && (
+              <Button onClick={() => join(supportCall)}>Rejoin call</Button>
             )}
             {status === 'idle' && (
               <Button variant="outline" onClick={() => router.back()}>Go back</Button>
