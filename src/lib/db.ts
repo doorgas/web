@@ -36,6 +36,12 @@ function createPool(): mysql.Pool {
     database: process.env.DB_NAME || '',
     port: intFromEnv('DB_PORT', 3306, 1, 65535),
     ssl: sslFromEnv(),
+    // MySQL 8 accounts (caching_sha2_password) log in over a plain connection by
+    // fetching the server's public key. mysql2 3.27 refuses that unless told
+    // otherwise, which would stop the app from connecting. Someone able to alter
+    // traffic between app and database could abuse it: set DB_SSL when they are
+    // not on the same machine or private network. With TLS this is not used.
+    allowPublicKeyRetrieval: sslFromEnv() === undefined,
     waitForConnections: true,
     connectionLimit,
     // Idle connections are only closed when maxIdle is below connectionLimit.
