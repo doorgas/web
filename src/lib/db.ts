@@ -1,10 +1,19 @@
 import { drizzle } from 'drizzle-orm/mysql2';
 import mysql from 'mysql2/promise';
 import * as schema from './schema'; // ✅ ensure this imports all table definitions
+import { dbConnectionSettings } from './db-config';
 
-// Check if database environment variables are set
-if (!process.env.DB_HOST || !process.env.DB_USER || !process.env.DB_PASS || !process.env.DB_NAME) {
-  console.warn('Database environment variables not configured. Some features may not work.');
+const settings = dbConnectionSettings();
+
+// Name the variables that are missing or empty, so a deployment with a mistyped
+// or unset variable can be fixed from the log alone. Values are never logged.
+if (settings.urlProblem) console.warn(settings.urlProblem);
+if (settings.missing.length > 0) {
+  console.warn(
+    `Database environment variables not configured: ${settings.missing.join(', ')} ${settings.missing.length === 1 ? 'is' : 'are'} missing or empty. ` +
+      'Set them (or a single DATABASE_URL of the form mysql://user:password@host:3306/database) in the deployment ' +
+      'environment and redeploy; the database cannot be used until then.'
+  );
 }
 
 function intFromEnv(name: string, fallback: number, min: number, max: number): number {
@@ -18,9 +27,8 @@ function intFromEnv(name: string, fallback: number, min: number, max: number): n
  * unset / other    plain connection (unchanged default)
  */
 function sslFromEnv(): mysql.PoolOptions['ssl'] {
-  const mode = (process.env.DB_SSL ?? '').trim().toLowerCase();
-  if (mode === 'true' || mode === '1' || mode === 'require') return { rejectUnauthorized: true };
-  if (mode === 'no-verify') return { rejectUnauthorized: false };
+  if (settings.ssl === 'true') return { rejectUnauthorized: true };
+  if (settings.ssl === 'no-verify') return { rejectUnauthorized: false };
   return undefined;
 }
 
@@ -30,11 +38,11 @@ function createPool(): mysql.Pool {
   const connectionLimit = intFromEnv('DB_POOL_SIZE', 5, 1, 100);
 
   return mysql.createPool({
-    host: process.env.DB_HOST || 'localhost',
-    user: process.env.DB_USER || '',
-    password: process.env.DB_PASS || '',
-    database: process.env.DB_NAME || '',
-    port: intFromEnv('DB_PORT', 3306, 1, 65535),
+    host: settings.host,
+    user: settings.user,
+    password: settings.password,
+    database: settings.database,
+    port: settings.port,
     ssl: sslFromEnv(),
     // MySQL 8 accounts (caching_sha2_password) log in over a plain connection by
     // fetching the server's public key. mysql2 3.27 refuses that unless told
