@@ -1,5 +1,6 @@
 import { and, eq, inArray } from 'drizzle-orm';
 import { db } from '@/lib/db';
+import { dbConnectionSettings } from '@/lib/db-config';
 import { settings } from '@/lib/schema';
 
 /**
@@ -17,7 +18,7 @@ type Entry = { value: string | undefined; expires: number };
 const cache = new Map<string, Entry>();
 
 export function isDatabaseConfigured(): boolean {
-  return Boolean(process.env.DB_HOST && process.env.DB_USER && process.env.DB_PASS && process.env.DB_NAME);
+  return dbConnectionSettings().missing.length === 0;
 }
 
 export interface SettingsReadOptions {
