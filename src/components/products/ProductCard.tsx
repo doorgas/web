@@ -56,11 +56,11 @@ function ProductCardComponent({ product, onAddToCart, eager = false }: ProductCa
             <Badge variant="destructive">Out of Stock</Badge>
           </div>
         )}
-        <Badge 
-          className="absolute top-2 right-2 bg-blue-100 text-blue-800"
-        >
-          {product.category}
-        </Badge>
+        {product.category && (
+          <Badge className="absolute top-2 right-2 bg-blue-100 text-blue-800">
+            {product.category}
+          </Badge>
+        )}
       </div>
       
       <CardContent className="p-4">

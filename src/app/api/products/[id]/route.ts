@@ -141,7 +141,7 @@ export async function GET(
     const transformedProduct = {
       id: item.id,
       name: item.name,
-      category: item.categoryName || 'Uncategorized',
+      category: item.categoryName || '',
       categorySlug: item.categorySlug || 'uncategorized',
       price: parseFloat(item.price?.toString() || '0'),
       comparePrice: item.comparePrice ? parseFloat(item.comparePrice.toString()) : null,

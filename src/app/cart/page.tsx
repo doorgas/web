@@ -125,7 +125,9 @@ export default function CartPage() {
                     <div className="flex justify-between items-start">
                       <div>
                         <h3 className="font-semibold">{item.product.name}</h3>
-                        <p className="text-sm text-muted-foreground">{item.product.category}</p>
+                        {item.product.category && (
+                          <p className="text-sm text-muted-foreground">{item.product.category}</p>
+                        )}
                         
                         {/* Show selected variant information */}
                         {item.product.selectedAttributes && Object.keys(item.product.selectedAttributes).length > 0 && (
