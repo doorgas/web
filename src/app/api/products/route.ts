@@ -138,7 +138,7 @@ export async function GET(req: NextRequest) {
       return {
         id: row.id,
         name: row.name,
-        category: row.categoryName || 'Uncategorized',
+        category: row.categoryName || '',
         categorySlug: row.categorySlug || 'uncategorized',
         price: displayPrice,
         comparePrice: row.comparePrice ? parseFloat(row.comparePrice.toString()) : null,

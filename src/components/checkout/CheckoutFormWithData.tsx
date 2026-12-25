@@ -332,7 +332,9 @@ export function CheckoutFormWithData({ total, loyaltySettings, customerPoints, o
               />
               <div className="flex-1 min-w-0">
                 <h4 className="font-medium truncate">{item.product.name}</h4>
-                <p className="text-sm text-muted-foreground">{item.product.category}</p>
+                {item.product.category && (
+                  <p className="text-sm text-muted-foreground">{item.product.category}</p>
+                )}
                 
                 {/* Show selected variant information */}
                 {item.product.selectedAttributes && Object.keys(item.product.selectedAttributes).length > 0 && (
